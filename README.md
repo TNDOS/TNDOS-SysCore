@@ -136,7 +136,8 @@ src/kernel/shell.c     Shell、命令、autoexec.bat 批处理
 src/drv/               驱动 SDK 与示例驱动（VGA.EFI / KBD.EFI）
 boot/                  随源码部署的引导期配置文件
 tools/build-run.ps1    一键构建 + 启动验证
-build/                 构建产物（build/esp 为树，build/esp.img 为磁盘映像）
+build/                 构建产物（build/esp 为树，build/esp.img 为磁盘映像，
+                       build/esp.vhd 是同一个卷包成 VHD —— 发行和 VMware 直接挂这个）
 ```
 
 **TNX 的样例程序、最小运行时、链接脚本不在本仓库** —— 它们在 **TNDOS-SDK**，

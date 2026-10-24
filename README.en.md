@@ -141,7 +141,9 @@ src/kernel/shell.c     shell, commands, autoexec.bat batch processing
 src/drv/               driver SDK and sample drivers (VGA.EFI / KBD.EFI)
 boot/                  boot-time config files deployed with the sources
 tools/build-run.ps1    one-shot build + boot verification
-build/                 build output (build/esp is the tree, build/esp.img the disk image)
+build/                 build output (build/esp is the tree, build/esp.img the disk image,
+                       build/esp.vhd is that same volume wrapped as a VHD -- this is what
+                       ships, and what you mount in VMware)
 ```
 
 **The TNX sample program, minimal runtime and linker script are not in this repository** —
