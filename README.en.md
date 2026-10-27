@@ -215,6 +215,7 @@ All documents below are in Chinese.
 
 | Document | Contents |
 |---|---|
+| [docs/TEST-REPORT.md](docs/TEST-REPORT.md) | **Test report: what is verified, what is not, and which large tests are still missing** (in Chinese) |
 | [docs/STATUS.md](docs/STATUS.md) | Milestone progress and runtime self-checks |
 | [docs/PITFALLS.md](docs/PITFALLS.md) | Bugs actually hit during development (all "compiled fine, only showed up at runtime") |
 | [docs/DRIVERS.md](docs/DRIVERS.md) | Driver model (`DEVICE=`) semantics and conventions |
