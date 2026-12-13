@@ -420,6 +420,69 @@ int boot_exit(void) {
  *     驱动启动 -> 块设备 -> DP 切分区 -> 挂卷 -> 重建盘符
  * ==========================================================================*/
 
+/* ============================================================================
+ * **重启。** 三条路，按可靠程度从高到低试：
+ *
+ *   1  RuntimeServices->ResetSystem —— 规范做法，exitboot 之后仍然可用
+ *   2  写 0xCF9（PCI reset control），老芯片组上很好用
+ *   3  三级故障：把 IDT 限长清零再触发异常，CPU 必然复位
+ *
+ * -f  重启并进入固件设置界面（UEFI 的 OsIndications.BOOT_TO_FW_UI）
+ * -t N 等 N 秒再重启（给「跑完脚本自动重启」用）
+ * ==========================================================================*/
+static void reboot_fallback(void) {
+    int i;
+    /* 0xCF9：bit1 = 系统复位，bit2 = 置位后触发 */
+    __asm__ __volatile__("outb %0, %1" :: "a"((UINT8)0x06), "Nd"((UINT16)0xCF9));
+    for (i = 0; i < 1000000; i++) __asm__ __volatile__("pause");
+    /* 键盘控制器复位 */
+    __asm__ __volatile__("outb %0, %1" :: "a"((UINT8)0xFE), "Nd"((UINT16)0x64));
+    for (i = 0; i < 1000000; i++) __asm__ __volatile__("pause");
+    /* 三级故障：IDT 限长 0，然后 int3 */
+    {
+        struct { UINT16 limit; UINT64 base; } __attribute__((packed)) idtr = { 0, 0 };
+        __asm__ __volatile__("lidt %0" :: "m"(idtr));
+        __asm__ __volatile__("int3");
+    }
+    for (;;) __asm__ __volatile__("hlt");
+}
+
+/* EFI_GLOBAL_VARIABLE 的 GUID：8BE4DF61-93CA-11D2-AA0D-00E098032B8C */
+static const EFI_GUID kGlobalVarGuid = {
+    0x8BE4DF61u, 0x93CA, 0x11D2,
+    { 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C }
+};
+
+void tnd_reboot(int to_fw, int delay_s) {
+    int s;
+
+    for (s = 0; s < delay_s; s++) {
+        con_puts("  rebooting in "); con_u64((UINT64)(delay_s - s)); con_puts(" ...\r\n");
+        t_delay_us(1000000u);
+    }
+
+    if (to_fw && gEnv.RT && gEnv.RT->SetVariable) {
+        /* OsIndications = EFI_OS_INDICATIONS_BOOT_TO_FW_UI (bit0) */
+        CHAR16 name[15];
+        UINT64 ind = 1;
+        static const char *n = "OsIndications";
+        UINTN i;
+        for (i = 0; i < 14 && n[i]; i++) name[i] = (CHAR16)n[i];
+        name[i] = 0;
+        /* efi.h 里 SetVariable 声明成 VOID*，这里自己给它一个签名再调用。 */
+        typedef EFI_STATUS (*TND_SETVAR)(CHAR16 *, EFI_GUID *, UINT32, UINTN, void *);
+        ((TND_SETVAR)gEnv.RT->SetVariable)(name, (EFI_GUID *)&kGlobalVarGuid,
+                                           0x00000001u | 0x00000002u | 0x00000004u,
+                                           sizeof(ind), &ind);
+        con_puts("  firmware setup requested (OsIndications)\r\n");
+    }
+
+    if (gEnv.RT && gEnv.RT->ResetSystem) {
+        gEnv.RT->ResetSystem(EfiResetCold, 0, 0, 0);
+    }
+    reboot_fallback();
+}
+
 void phase_b(void) {
     static int done = 0;
     int rc = 0;

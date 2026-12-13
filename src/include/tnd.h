@@ -536,6 +536,7 @@ int  shell_start(void);
 int  shell_preboot(void);   /* stage A: runs autoexec.bat only */
 void phase_b(void);         /* 阶段 B：驱动 / 块设备 / 分区 / 挂卷 / 盘符 */
 void fb_wc_report(void);    /* 在提示符处重打一次帧缓冲 WC 结论 */
+void tnd_reboot(int to_fw, int delay_s);   /* -f 到固件设置；delay 秒后重启 */
 void shell_exec_line(char *line);
 void shell_exec_batch(const char *label, const char *text, UINTN len);
 

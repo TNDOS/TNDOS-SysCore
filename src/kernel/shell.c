@@ -111,6 +111,7 @@ static void cmd_help(void) {
     con_puts("\r\n");
     con_puts("  TNDDOS built-in commands\r\n");
     con_puts("    HELP / VER / CLS / ECHO <text> / SET [NAME=VALUE] / EXIT\r\n");
+    con_puts("    REBOOT [-f] [-t N]  restart; -f = boot into firmware setup\r\n");
     con_puts("    DIR [path]        list a directory\r\n");
     con_puts("    CD [path]         change directory (supports .. and drive letters)\r\n");
     con_puts("    MD / RD <dir>     make / remove a directory\r\n");
@@ -844,6 +845,30 @@ void shell_exec_line(char *line) {
         if (!*arg) { con_puts("  "); con_putc(vfs_drive()); con_puts(":"); con_puts(vfs_cwd()); con_puts("\r\n"); return; }
         vfs_chdir(arg); return;
     }
+    if (!t_stricmp(cmd, "REBOOT")) {
+        /* reboot [-f] [-t N]
+         *   -f  重启并进入固件设置（OsIndications.BOOT_TO_FW_UI）
+         *   -t N 等 N 秒再重启（脚本跑完自动重启用） */
+        int toFw = 0, delay = 0;
+        const char *q = arg;
+        while (q && *q) {
+            while (*q == ' ') q++;
+            if (q[0] == '-' && (q[1] == 'f' || q[1] == 'F')) { toFw = 1; q += 2; continue; }
+            if (q[0] == '-' && (q[1] == 't' || q[1] == 'T')) {
+                q += 2;
+                while (*q == ' ') q++;
+                while (*q >= '0' && *q <= '9') { delay = delay * 10 + (*q - '0'); q++; }
+                continue;
+            }
+            break;
+        }
+        if (delay < 0) delay = 0;
+        if (delay > 3600) delay = 3600;
+        con_puts("");
+        tnd_reboot(toFw, delay);
+        return;
+    }
+
     if (!t_stricmp(cmd, "MD") || !t_stricmp(cmd, "MKDIR")) { if (!*arg) { con_puts("  usage: MD <dir>\r\n"); return; } vfs_mkdir(arg); return; }
     if (!t_stricmp(cmd, "RD") || !t_stricmp(cmd, "RMDIR")) { if (!*arg) { con_puts("  usage: RD <dir>\r\n"); return; } vfs_rmdir(arg); return; }
     if (!t_stricmp(cmd, "TYPE")) { if (!*arg) { con_puts("  usage: TYPE <file>\r\n"); return; } vfs_type(arg); return; }

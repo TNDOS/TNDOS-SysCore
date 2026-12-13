@@ -396,6 +396,59 @@ static int pat_supported(void) {
     return (d >> 16) & 1;
 }
 
+/* **在 2 MiB / 1 GiB 大页上原地设 WC —— 不拆页。**
+ *
+ * 关键事实：PAT 位在 2 MiB 的 PDE 和 1 GiB 的 PDPT 上**都是 bit12**，
+ * PCD 是 bit4。而 PS=1 时 bit12 不属于地址（地址从 bit21 / bit30 起），
+ * 所以改这两位不会动到物理地址。
+ *
+ * 之前为了设 PAT 去拆页，是没有必要的：拆页要搬属性、要核对、要回滚，
+ * 而「整个 2 MiB 都标 WC」对帧缓冲来说完全够用。 */
+static int map_big_wc(UINT64 phys, UINT64 len) {
+    UINT64 pa, end = phys + len;
+    UINT64 *pml4;
+    int touched = 0;
+
+    if (!gActive || !gPml4) return 0;
+    pml4 = (UINT64 *)(UINTN)gPml4;
+
+    for (pa = phys & ~(UINT64)0xFFF; pa < end; ) {
+        int i4 = (int)((pa >> 39) & 0x1FF);
+        int i3 = (int)((pa >> 30) & 0x1FF);
+        int i2 = (int)((pa >> 21) & 0x1FF);
+        UINT64 *pdpt, *pd;
+
+        if (!(pml4[i4] & 1)) return 0;
+        pdpt = (UINT64 *)(UINTN)(pml4[i4] & 0x000FFFFFFFFFF000ULL);
+        if (!(pdpt[i3] & 1)) return 0;
+
+        if (pdpt[i3] & 0x80) {                    /* 1 GiB 页 */
+            pdpt[i3] = (pdpt[i3] | (1ull << 12)) & ~(1ull << 4);
+            touched++;
+            pa = (pa & ~(((UINT64)1 << 30) - 1)) + ((UINT64)1 << 30);
+            continue;
+        }
+
+        pd = (UINT64 *)(UINTN)(pdpt[i3] & 0x000FFFFFFFFFF000ULL);
+        if (!(pd[i2] & 1)) return 0;
+        if (!(pd[i2] & 0x80)) return 0;           /* 4 KiB 页：走另一条路 */
+
+        pd[i2] = (pd[i2] | (1ull << 12)) & ~(1ull << 4);
+        touched++;
+        pa = (pa & ~(((UINT64)1 << 21) - 1)) + ((UINT64)1 << 21);
+    }
+
+    /* 改了映射，TLB 必须作废 —— 重载 CR3 最省事，也不会丢上下文（恒等映射）。 */
+    {
+        UINT64 cr3;
+        __asm__ __volatile__("movq %%cr3, %0" : "=r"(cr3));
+        __asm__ __volatile__("movq %0, %%cr3" :: "r"(cr3) : "memory");
+    }
+    log_puts("[log] paging: WC set on "); log_u64((UINT64)touched);
+    log_puts(" big page(s)\r\n");
+    return 1;
+}
+
 int paging_map_wc(UINT64 phys, UINT64 len) {
     UINT64 pat, pa, end;
     int kind, n4 = 0, n2 = 0, n1 = 0, nomap = 0;
@@ -451,8 +504,15 @@ int paging_map_wc(UINT64 phys, UINT64 len) {
      *
      * 所以：**只有本来就是 4 KiB 页时才设 PAT**；大页就放弃，让 MTRR 那条
      * 路兜底，屏幕上说清原因。零风险，且不少机器的 GOP 帧缓冲本来就是 4K 页。 */
-    if ((n2 || n1) && !gNoPat) {
-        log_puts("[log] paging: WC skipped -- firmware maps the framebuffer with big pages\r\n");
+    /* **大页：原地设 WC，不拆页。**
+     * 拆页那条路（split_1g / split_2m）保留着，但现在不用它 ——
+     * 2 MiB 大页上直接改 PAT/PCD 两位就能覆盖整个帧缓冲。 */
+    if (n2 || n1) {
+        if (map_big_wc(phys, len)) {
+            log_puts("[log] paging: framebuffer mapped WC via PAT (big pages, in place)\r\n");
+            return 1;
+        }
+        log_puts("[log] paging: WC skipped -- big pages and in-place PAT failed\r\n");
         return 0;
     }
 

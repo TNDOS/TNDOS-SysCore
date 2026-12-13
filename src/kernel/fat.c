@@ -499,13 +499,73 @@ typedef struct {
     int         found;
 } LOOKUP_CTX;
 
+static UINT64 gFreeClusters = 0;
+static int    gFreeValid = 0;
+
+static char gLfn[260];
+static int  gLfnLen;
+
+static void lfn_reset(void) { gLfnLen = 0; gLfn[0] = 0; }
+
+/* 换卷时清掉所有跨卷会串味的静态缓存。定义在这里是因为要用到
+ * gFreeValid 和 gLfn —— 它们都在这个位置附近才出现。 */
+static void vol_reset_caches(void) {
+    gFreeValid = 0;
+    gLfnLen    = 0;
+    gLfn[0]    = 0;
+}
+
+/* 取一片 LFN。13 个字符分散在三个不连续的位置（UCS-2，每字符 2 字节）。 */
+static void lfn_take(const FAT_DIRENT *e) {
+    static const UINT8 offs[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+    UINT8 ord = e->Name[0];
+    int   seq, i, base;
+
+    if (ord & 0x40) lfn_reset();            /* 最后一片先到 */
+    seq = (int)(ord & 0x1F) - 1;
+    if (seq < 0 || seq > 19) { lfn_reset(); return; }
+    base = seq * 13;
+    for (i = 0; i < 13; i++) {
+        UINT8 lo = ((const UINT8 *)e)[offs[i]];
+        UINT8 hi = ((const UINT8 *)e)[offs[i] + 1];
+        if (lo == 0 && hi == 0) break;      /* 这一段结束 */
+        if (base + i >= (int)sizeof(gLfn) - 1) break;
+        gLfn[base + i] = (hi == 0 && lo >= 0x20 && lo < 0x7F) ? (char)lo : '?';
+        /* **只在「当前末尾」写终止符。**
+         *
+         * LFN 的段是**倒着来**的：最后一段（ord 0x40）先落到 base=13，
+         * 然后第一段落到 base=0。原来无条件写 gLfn[base+i+1]=0，于是第一段
+         * 的最后一位写到 13 —— 正好把第二段的首字符抹掉：
+         *
+         *     "System Volume Information"  ->  "System Volume"
+         *
+         * 只在末尾写，就碰不到已经存在的字符。 */
+        if ((UINTN)(base + i + 1) >= gLfnLen) {
+            gLfnLen = (UINTN)(base + i + 1);
+            gLfn[gLfnLen] = 0;
+        }
+    }
+}
+
 static int lookup_cb(const FAT_DIRENT *e, UINT64 lba, UINT32 off, void *ctx) {
     LOOKUP_CTX *k = (LOOKUP_CTX *)ctx;
+    int  hit = 0;
+
     if (e->Name[0] == DIRENT_END)  return 1;      /* 目录到此结束 */
-    if (e->Name[0] == DIRENT_FREE) return 0;
-    if (e->Attr == ATTR_LFN)       return 0;
-    if (e->Attr & ATTR_VOLUME)     return 0;
-    if (!name_eq(e, k->want))      return 0;
+    if (e->Name[0] == DIRENT_FREE) { lfn_reset(); return 0; }
+
+    /* **LFN 项要攒起来。**
+     *
+     * 原来这里直接 return 0（跳过），于是「按长名字查找」根本不存在：
+     * md 能建出长名字，但 cd / del / rd / ren 用长名字一律找不到。 */
+    if (e->Attr == ATTR_LFN)       { lfn_take(e); return 0; }
+    if (e->Attr & ATTR_VOLUME)     { lfn_reset(); return 0; }
+
+    if (gLfnLen > 0 && gLfn[0] && t_stricmp(gLfn, k->want) == 0) hit = 1;
+    else if (name_eq(e, k->want)) hit = 1;
+    lfn_reset();
+    if (!hit) return 0;
+
     if (k->out)    t_memcpy(k->out, e, sizeof(FAT_DIRENT));
     if (k->outLba) *k->outLba = lba;
     if (k->outOff) *k->outOff = off;
@@ -672,8 +732,6 @@ static void print_commas(UINT64 v) {
 
 /* 剩余空间：数 FAT 里的空表项。第一次算完就缓存 —— 每次 dir 都扫一遍 FAT
  * 在 63K 簇的盘上要读 500 个扇区，没必要。 */
-static UINT64 gFreeClusters = 0;
-static int    gFreeValid = 0;
 
 static UINT64 count_free_clusters(void) {
     UINT32 cl;
@@ -759,51 +817,6 @@ static void pad2(UINTN v) { if (v < 10) con_putc('0'); { char b[8]; t_utoa((UINT
  * 要搬一整套表进来，为了显示一个目录名不值得。非 ASCII 的字符会变成
  * `?`，这是**已知限制**，不是 bug。
  * -------------------------------------------------------------------------*/
-static char gLfn[260];
-static int  gLfnLen;
-
-static void lfn_reset(void) { gLfnLen = 0; gLfn[0] = 0; }
-
-/* 换卷时清掉所有跨卷会串味的静态缓存。定义在这里是因为要用到
- * gFreeValid 和 gLfn —— 它们都在这个位置附近才出现。 */
-static void vol_reset_caches(void) {
-    gFreeValid = 0;
-    gLfnLen    = 0;
-    gLfn[0]    = 0;
-}
-
-/* 取一片 LFN。13 个字符分散在三个不连续的位置（UCS-2，每字符 2 字节）。 */
-static void lfn_take(const FAT_DIRENT *e) {
-    static const UINT8 offs[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
-    UINT8 ord = e->Name[0];
-    int   seq, i, base;
-
-    if (ord & 0x40) lfn_reset();            /* 最后一片先到 */
-    seq = (int)(ord & 0x1F) - 1;
-    if (seq < 0 || seq > 19) { lfn_reset(); return; }
-    base = seq * 13;
-    for (i = 0; i < 13; i++) {
-        UINT8 lo = ((const UINT8 *)e)[offs[i]];
-        UINT8 hi = ((const UINT8 *)e)[offs[i] + 1];
-        if (lo == 0 && hi == 0) break;      /* 这一段结束 */
-        if (base + i >= (int)sizeof(gLfn) - 1) break;
-        gLfn[base + i] = (hi == 0 && lo >= 0x20 && lo < 0x7F) ? (char)lo : '?';
-        /* **只在「当前末尾」写终止符。**
-         *
-         * LFN 的段是**倒着来**的：最后一段（ord 0x40）先落到 base=13，
-         * 然后第一段落到 base=0。原来无条件写 gLfn[base+i+1]=0，于是第一段
-         * 的最后一位写到 13 —— 正好把第二段的首字符抹掉：
-         *
-         *     "System Volume Information"  ->  "System Volume"
-         *
-         * 只在末尾写，就碰不到已经存在的字符。 */
-        if ((UINTN)(base + i + 1) >= gLfnLen) {
-            gLfnLen = (UINTN)(base + i + 1);
-            gLfn[gLfnLen] = 0;
-        }
-    }
-}
-
 static void print_entry(const FAT_DIRENT *e, const char *name, int isDir) {
     UINT16 fdate = e->WrtDate, ftime = e->WrtTime;
     UINTN  y, m, d, hh, mm, len;
@@ -1112,10 +1125,163 @@ static int dir_find_slot(UINT32 dirClus, int isRoot, UINT64 *lba, UINT32 *off) {
 }
 
 /* 在父目录里加一个条目 */
+/* ============================================================================
+ * **长文件名（LFN）的创建。**
+ *
+ * FAT 里「长名字」不是一个字段，而是**一串伪目录项**排在真 8.3 项前面：
+ *   · 每项存 13 个 UTF-16 字符，按 1..N 编号，**最后一片带 0x40 位**；
+ *   · 磁盘顺序是**倒着**的：N, N-1, ..., 1，然后才是 8.3 项；
+ *   · 每项带一个校验和，由 8.3 名算出 —— 对不上就当没这串长名字。
+ *
+ * 之前只做了「读」，所以 dir 能显示长名字，但创建出来的是被截断的 8.3 名。
+ * ==========================================================================*/
+
+static UINT8 lfn_checksum(const UINT8 nm[11]) {
+    UINT8 sum = 0;
+    int i;
+    for (i = 0; i < 11; i++) sum = (UINT8)(((sum & 1) ? 0x80 : 0) + (sum >> 1) + nm[i]);
+    return sum;
+}
+
+/* 需要几个 LFN 项：0 表示这是合法的 8.3 名，不用 LFN。 */
+static int lfn_slots(const char *name) {
+    UINTN n = t_strlen(name);
+    UINTN i;
+    int base = 0, ext = 0, hasDot = 0;
+
+    if (n == 0 || n > 255) return 0;
+    for (i = 0; i < n; i++) {
+        char c = name[i];
+        if (c == '.') { if (!hasDot) { hasDot = 1; continue; } return (int)((n + 12) / 13); }
+        if (!(c >= 0x20 && c < 0x7F)) return (int)((n + 12) / 13);
+    }
+    /* 三个字符以上就算「8.3 装不下」，一律走 LFN —— 宁可多写几项，
+     * 也不要把名字截断：截断是**静默的数据错误**。 */
+    if (n > 12) return (int)((n + 12) / 13);
+    (void)base; (void)ext;
+    return 0;
+}
+
+/* 找 need 个**连续**的空槽。返回 1 时 lbas[]/offs[] 填好。 */
+typedef struct {
+    UINT64 lba[64];
+    UINT32 off[64];
+    int    n;
+    int    want;
+} RUN_CTX;
+
+static int run_cb(const FAT_DIRENT *e, UINT64 lba, UINT32 off, void *ctx) {
+    RUN_CTX *r = (RUN_CTX *)ctx;
+    if (e->Name[0] == DIRENT_END) {        /* 从这里到目录末尾全空 */
+        UINT64 l = lba; UINT32 o = off;
+        while (r->n < r->want && r->n < 64) {
+            r->lba[r->n] = l; r->off[r->n] = o; r->n++;
+            o += 32;
+            if (o >= gV.bps) { o = 0; l++; }
+        }
+        return 1;
+    }
+    if (e->Name[0] == DIRENT_FREE) {       /* 已删除的项可以复用 */
+        if (r->n < r->want && r->n < 64) { r->lba[r->n] = lba; r->off[r->n] = off; r->n++; }
+        return 0;
+    }
+    r->n = 0;                              /* 中间有真项：连续段断了 */
+    return 0;
+}
+
+static int dir_find_run(UINT32 parentClus, int parentIsRoot, int want,
+                        UINT64 *lbas, UINT32 *offs) {
+    RUN_CTX r;
+    int i;
+    r.n = 0; r.want = want;
+    dir_walk(parentClus, parentIsRoot, run_cb, &r);
+    if (r.n < want) return 0;
+    for (i = 0; i < want; i++) { lbas[i] = r.lba[i]; offs[i] = r.off[i]; }
+    return 1;
+}
+
 static int dir_add(UINT32 parentClus, int parentIsRoot, const char *name,
                    UINT8 attr, UINT32 firstClus, UINT32 size) {
     UINT64 lba; UINT32 off;
     UINT8  sec[512];
+
+    /* **长名字走 LFN 路径。** 8.3 名就直接写一项；否则先写 LFN 串再写 8.3 项。 */
+    {
+        int need = lfn_slots(name);
+        if (need > 0) {
+            UINT64 lb[64]; UINT32 of[64];
+            UINT8  nm[11];
+            UINT8  chk;
+            int k2;
+            UINTN len2 = t_strlen(name);
+
+            log_puts("[log] lfn: need="); log_u64((UINT64)need);
+            log_puts(" name="); log_puts(name); log_puts("\r\n");
+            if (!dir_find_run(parentClus, parentIsRoot, need + 1, lb, of)) {
+                log_puts("[log] lfn: no run of slots\r\n");
+                return 0;
+            }
+            name_to_dirent(name, nm);
+            chk = lfn_checksum(nm);
+
+            /* 从最后一片往前写：ord = seq | (最后一片 ? 0x40 : 0) */
+            for (k2 = need; k2 >= 1; k2--) {
+                UINT8 sec2[512];
+                UINTN base = (UINTN)(k2 - 1) * 13;
+                static const UINT8 offs2[13] = { 1,3,5,7,9, 14,16,18,20,22,24, 28,30 };
+
+                if (!sec_read(lb[need - k2], sec2)) return 0;
+                {
+                    UINT8 *raw = sec2 + of[need - k2];   /* **按字节写**：LFN 项不是 FAT_DIRENT */
+                    UINTN q2;
+                    for (q2 = 0; q2 < 32; q2++) raw[q2] = 0;
+                    raw[0]  = (UINT8)(k2 | ((k2 == need) ? 0x40 : 0));
+                    raw[11] = 0x0F;              /* attr = LFN */
+                    raw[13] = chk;               /* 校验和 */
+                    {
+                        /* 结尾必须是 0x0000，再往后才是 0xFFFF。
+                         * 只填 0xFFFF 的话，读的人没有终止符，会把填充
+                         * 当成字符读成一串问号（我们就这么显示过）。 */
+                        int terminated = 0;
+                        for (q2 = 0; q2 < 13; q2++) {
+                            UINTN idx2 = base + q2;
+                            if (idx2 < len2) {
+                                raw[offs2[q2]]     = (UINT8)name[idx2];
+                                raw[offs2[q2] + 1] = 0;
+                            } else if (!terminated) {
+                                raw[offs2[q2]]     = 0x00;
+                                raw[offs2[q2] + 1] = 0x00;
+                                terminated = 1;
+                            } else {
+                                raw[offs2[q2]]     = 0xFF;
+                                raw[offs2[q2] + 1] = 0xFF;
+                            }
+                        }
+                    }
+                }
+                if (!sec_write(lb[need - k2], sec2)) return 0;
+                if (!sec_write(lb[k2], sec2)) return 0;
+            }
+
+            /* 最后写 8.3 项 */
+            {
+                UINT8 sec3[512];
+                FAT_DIRENT *e3;
+                if (!sec_read(lb[need], sec3)) return 0;
+                e3 = (FAT_DIRENT *)(sec3 + of[need]);
+                t_memzero(e3, sizeof(FAT_DIRENT));
+                t_memcpy(e3->Name, nm, 11);
+                e3->Attr      = attr;
+                e3->FstClusHI = (UINT16)(firstClus >> 16);
+                e3->FstClusLO = (UINT16)(firstClus & 0xFFFF);
+                e3->FileSize  = size;
+                e3->WrtDate   = 0x21;
+                e3->WrtTime   = 0;
+                if (!sec_write(lb[need], sec3)) return 0;
+            }
+            return 1;
+        }
+    }
 
     if (!dir_find_slot(parentClus, parentIsRoot, &lba, &off)) return 0;
     if (!sec_read(lba, sec)) return 0;
