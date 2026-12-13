@@ -61,7 +61,39 @@ static UINT64 gEcamBase = 0;
 static UINT8  gEcamBusStart = 0, gEcamBusEnd = 0;
 static int    gEcamOk = 0;
 
-int      pci_ready(void)     { return gEcamOk; }
+/* ============================================================================
+ * **没有 MCFG 不等于没有 PCI。**
+ *
+ * 这里原来只有 ECAM 一条路：拿不到 MCFG 就整个放弃枚举。VirtualBox 的 EFI
+ * 就不发 MCFG —— 于是驱动全部注册、一个也绑不上、一块盘都看不见，而屏幕上
+ * 只有一句 "pci: no ECAM -- PCI enumeration unavailable"，看着像没事。
+ *
+ * 传统配置周期（0xCF8 选地址 / 0xCFC 读写数据）从 1993 年活到现在，
+ * 虚拟机固件对它支持得比 MCFG 还好。内核能碰端口 —— log.c 早就在用 inb/outb，
+ * 上面那句「内核是 MS ABI，碰不到端口」是过时的说法。
+ * ==========================================================================*/
+static int gLegacyOk = 0;
+
+static UINT32 cfg_in32(UINT16 port) {
+    UINT32 v;
+    __asm__ __volatile__("inl %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+static void cfg_out32(UINT16 port, UINT32 v) {
+    __asm__ __volatile__("outl %0, %1" :: "a"(v), "Nd"(port));
+}
+
+static UINT32 legacy_cfg(UINT8 bus, UINT8 dev, UINT8 fn, UINT8 off) {
+    UINT32 addr = 0x80000000u
+                | ((UINT32)bus << 16)
+                | ((UINT32)(dev & 0x1F) << 11)
+                | ((UINT32)(fn & 0x07) << 8)
+                | (UINT32)(off & 0xFC);
+    cfg_out32(0xCF8, addr);
+    return cfg_in32(0xCFC);
+}
+
+int      pci_ready(void)     { return gEcamOk || gLegacyOk; }
 UINT64   pci_ecam_base(void) { return gEcamBase; }
 
 /* ECAM 布局：每（总线, 设备, 功能）占 4KB，设备占 32KB（8 个功能） */
@@ -75,8 +107,9 @@ static volatile UINT32 *ecam(UINT8 bus, UINT8 dev, UINT8 fn, UINT8 off) {
 }
 
 UINT32 pci_read32(UINT8 bus, UINT8 dev, UINT8 fn, UINT8 off) {
-    if (!gEcamOk) return 0xFFFFFFFFu;
-    return *ecam(bus, dev, fn, off);
+    if (gEcamOk)   return *ecam(bus, dev, fn, off);
+    if (gLegacyOk) return legacy_cfg(bus, dev, fn, off);
+    return 0xFFFFFFFFu;
 }
 
 static UINT16 pci_vendor(UINT8 bus, UINT8 dev, UINT8 fn) {
@@ -181,7 +214,7 @@ int pci_init(void) {
     EFI_CONFIGURATION_TABLE *ct;
     UINTN n, i;
 
-    gEcamOk = 0; gEcamBase = 0;
+    gEcamOk = 0; gEcamBase = 0; gLegacyOk = 0;
 
     if (!gEnv.ST || !gEnv.ST->ConfigurationTable) {
         log_puts("[log] pci: no configuration table\r\n"); return 0;
@@ -199,8 +232,11 @@ int pci_init(void) {
     }
 
     if (!gEcamOk) {
-        log_puts("[log] pci: no ECAM -- PCI enumeration unavailable\r\n");
-        return 0;
+        /* 退到传统配置周期。这不是降级 —— 对绝大多数机器它一样能枚举出全部
+         * bus 0 上的设备，只是访问慢一点（每次读要两条端口指令）。 */
+        gLegacyOk = 1;
+        log_puts("[log] pci: no MCFG -- using legacy 0xCF8/0xCFC config cycles\r\n");
+        return 1;
     }
     return 1;
 }
@@ -251,6 +287,41 @@ int pci_disown(int bus, int dev, int fun) {
 
     if (gEnv.BS->FreePool) gEnv.BS->FreePool(buf);
     return done;
+}
+
+/* ============================================================================
+ * **摘驱动要推迟到所有驱动都加载完之后。**
+ *
+ * 驱动文件是从**固件的文件系统**里读的（那时还没有块设备）。而 NVMe 驱动一
+ * 绑定就会 pci_disown 掉固件自己的 NVMe 驱动 —— 那块盘上正好是我们的 ESP。
+ * 于是那一刻起固件读不了盘，下一个要打开的 AHCI.TNX 得到 EFI_MEDIA_CHANGED。
+ *
+ * 实测：VMware 和 VirtualBox 上都是同一句话、同一个文件；把加载顺序换一下
+ * 就变成另一个文件失败。跟硬件无关，纯粹是顺序。
+ *
+ * 解法不是重排驱动（谁占着启动盘是因机器而异的），而是把「摘」这个动作从
+ * attach 里挪到驱动阶段结束之后 —— 它的目的本来就是运行期不打架。
+ * ==========================================================================*/
+#define TND_MAX_DEFER 24
+static struct { int bus, dev, fun; } gDefer[TND_MAX_DEFER];
+static int gDeferN = 0;
+
+void pci_own_defer(int bus, int dev, int fun) {
+    if (gDeferN < TND_MAX_DEFER) {
+        gDefer[gDeferN].bus = bus; gDefer[gDeferN].dev = dev; gDefer[gDeferN].fun = fun;
+        gDeferN++;
+        return;
+    }
+    pci_disown(bus, dev, fun);   /* 表满了就直接做，不能把请求丢掉 */
+}
+
+void pci_flush_deferred(void) {
+    int i;
+    if (!gDeferN) return;
+    log_puts("[log] pci: flushing "); log_u64((UINT64)gDeferN);
+    log_puts(" deferred disown(s) -- every driver image is loaded now\r\n");
+    for (i = 0; i < gDeferN; i++) pci_disown(gDefer[i].bus, gDefer[i].dev, gDefer[i].fun);
+    gDeferN = 0;
 }
 
 static TND_DEVICE gPciDev[TND_MAX_PCI];
@@ -371,9 +442,10 @@ void pci_scan(void) {
     int i, n;
 
     gPciCount = 0;
-    if (!gEcamOk) return;
+    if (!gEcamOk && !gLegacyOk) return;
 
-    scan_bus(gEcamBusStart);
+    /* 传统模式从 bus 0 开始；ECAM 模式从 MCFG 给的那条开始。 */
+    scan_bus(gEcamOk ? gEcamBusStart : 0);
 
     /* ---- 跟着 PCI 桥走 ----
      *

@@ -127,7 +127,41 @@ void conf_parse(const char *path, int isSystem) {
                 show_item("DEVICE", arg);
                 /* DEVICE=<文件>  ≈  load fs0:\<文件>：
                  * 读进来 -> LoadImage -> StartImage。失败只记账，不中断启动。 */
-                drv_load(arg);
+                /* **可选的 CLASS=aa:bb。**
+                 *
+                 * 声明「我只认这种 PCI 设备」。机器上没有匹配的设备时，这个
+                 * 驱动连文件都不会被读 —— NVMe-only 的机器不再加载 AHCI，
+                 * 「谁先启动谁把固件卷弄没」的顺序问题从源头消失。 */
+                {
+                    UINT32 cls8 = 0;
+                    char *p2;
+                    for (p2 = arg; *p2; p2++) {
+                        char *w = t_skip_ws(p2);
+                        if ((*p2 == ' ' || *p2 == '\t') && !t_strnicmp(w, "CLASS=", 6)) {
+                            char *v = w + 6;
+                            UINT32 hi = 0, lo = 0;
+                            while (*v && *v != ':' && *v != ' ') {
+                                hi <<= 4;
+                                if (*v >= '0' && *v <= '9') hi |= (UINT32)(*v - '0');
+                                else if (*v >= 'a' && *v <= 'f') hi |= (UINT32)(*v - 'a' + 10);
+                                else if (*v >= 'A' && *v <= 'F') hi |= (UINT32)(*v - 'A' + 10);
+                                v++;
+                            }
+                            if (*v == ':') v++;
+                            while (*v && *v != ' ') {
+                                lo <<= 4;
+                                if (*v >= '0' && *v <= '9') lo |= (UINT32)(*v - '0');
+                                else if (*v >= 'a' && *v <= 'f') lo |= (UINT32)(*v - 'a' + 10);
+                                else if (*v >= 'A' && *v <= 'F') lo |= (UINT32)(*v - 'A' + 10);
+                                v++;
+                            }
+                            cls8 = ((hi & 0xFFu) << 8) | (lo & 0xFFu);
+                            *p2 = 0;              /* 截断，arg 只剩路径 */
+                            break;
+                        }
+                    }
+                    drv_stage_class(arg, cls8);
+                }
             } else if (!t_strnicmp(q, "SHELL", 5) && (q[5] == '=' || q[5] == ' ')) {
                 char *arg = t_skip_ws(q + 5);
                 if (*arg == '=') arg = t_skip_ws(arg + 1);
@@ -147,6 +181,19 @@ void conf_parse(const char *path, int isSystem) {
         if (!save) break;
         p = eol + 1;
     }
+
+    /* **所有 DEVICE= 都过了，现在才能摘固件的驱动。**
+     *
+     * 驱动文件是固件从 ESP 上读的；先摘掉占用那块盘的控制器，后面的文件就
+     * 打不开了（实测 EFI_MEDIA_CHANGED）。摘的动作推迟到这里。 */
+    /* **这里不启动驱动。**
+     *
+     * 启动 = 复位控制器 = 固件挂着的那个卷作废。而 autoexec.bat 还要用固件的
+     * 文件系统读，所以「启动」必须等到 exitboot 之后（phase_b 里）。
+     *
+     * 这里只做一件收尾的事：把推迟的 pci_disown 执行掉 —— 它也只在这个阶段
+     * 能做，之后 Boot Services 就没了。 */
+    pci_flush_deferred();
 
     con_puts("    "); con_u64((UINT64)lines);
     con_puts(" lines -- "); con_u64((UINT64)applied);

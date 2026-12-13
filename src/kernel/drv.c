@@ -22,6 +22,10 @@ typedef struct {
     EFI_HANDLE handle;
     void      *imageBuf;
     UINTN      imageSize;
+    int        staged;      /* 1 = 映像已读进内存，还没开始跑 */
+    int        claimed;     /* 1 = 阶段 A 调过 tnx_devices()，等阶段 B 调 tnx_main() */
+    UINT64     tBase;       /* 认领时的映像基址（阶段 B 要在同一个窗口里再进一次） */
+    UINT64     tEntry;      /* 认领时的入口地址 */
     EFI_STATUS loadStatus;
     EFI_STATUS startStatus;
 } TND_DRIVER;
@@ -260,12 +264,52 @@ static int has_separator(const char *s) {
     return 0;
 }
 
-EFI_STATUS drv_load(const char *path) {
+/* ============================================================================
+ * **两阶段加载：先全部读进内存，再逐个启动。**
+ *
+ * 驱动文件是从**固件的文件系统**里读的。第一个跑起来的块驱动会复位它自己
+ * 的控制器，固件挂着的那个卷随即作废 —— 后面要打开的文件得到 EFI_MEDIA_CHANGED。
+ *
+ * 实测：VMware 与 VirtualBox 都是同一个文件（AHCI.TNX）、同一句话；把顺序
+ * 换一下，失败的就变成另一个文件。跟虚拟化无关，纯粹是「谁先跑了」。
+ *
+ * 所以读和跑必须分开：drv_stage 只读，drv_start_all 才跑。
+ * ==========================================================================*/
+
+static EFI_STATUS drv_stage_1(const char *path);   /* 定义在下面 */
+
+/* 这块机器上有没有这个 class 的 PCI 设备？（cls8 = class<<8 | subclass） */
+static int pci_has_class(UINT32 cls8) {
+    int i, n = pci_device_count();
+    for (i = 0; i < n; i++) {
+        const TND_DEVICE *dv = pci_device(i);
+        if (!dv) continue;
+        if ((((UINT32)dv->Class >> 8) & 0xFFFFu) == cls8) return 1;
+    }
+    return 0;
+}
+
+/* **按 class 按需加载。**
+ *
+ * cls8 != 0 时先看机器上有没有这种 PCI 设备；没有就直接跳过，连文件都不打开。
+ * 于是 NVMe-only 的机器不会去读 AHCI.TNX —— 「谁先启动把固件卷弄没」这类
+ * 顺序问题从源头消失，日志也干净（不再有 bound=0 的空驱动）。 */
+EFI_STATUS drv_stage_class(const char *path, UINT32 cls8) {
+    if (cls8 && !pci_has_class(cls8)) {
+        log_puts("[log] drv: skip "); log_puts(path);
+        log_puts(" -- no PCI device for class "); log_hex((UINT64)cls8);
+        log_puts("\r\n");
+        return EFI_SUCCESS;
+    }
+    return drv_stage_1(path);
+}
+
+/* 阶段一：读文件，不运行。 */
+static EFI_STATUS drv_stage_1(const char *path) {
     char full[TND_MAX_PATH];
     char sizebuf[400];                 /* EFI_FILE_INFO 足够放下普通文件名 */
     EFI_FILE_INFO *fi = (EFI_FILE_INFO *)sizebuf;
     EFI_FILE_PROTOCOL *f = 0;
-    EFI_HANDLE h = 0;
     TND_DRIVER *d;
     void *buf = 0;
     UINTN isz = sizeof(sizebuf), want, size = 0, total = 0;
@@ -290,7 +334,10 @@ EFI_STATUS drv_load(const char *path) {
         con_puts("  ("); con_puts(vfs_efi_error(s)); con_puts(")\r\n");
         d->loadStatus = s;
         gFail++;
-        log_puts("[log] drv open FAILED: "); log_puts(full); log_puts("\r\n");
+        log_puts("[log] drv open FAILED: "); log_puts(full);
+        log_puts("  status="); log_u64((UINT64)s);
+        log_puts("  kind="); log_puts(vfs_efi_error(s));
+        log_puts("\r\n");
         return s;
     }
 
@@ -325,52 +372,147 @@ EFI_STATUS drv_load(const char *path) {
     }
 
     log_puts("[log] drv: "); log_puts(full); log_puts("  ");
-    log_u64(total); log_puts(" bytes\r\n");
+    log_u64(total); log_puts(" bytes (staged)\r\n");
+
+    d->imageBuf   = buf;
+    d->imageSize  = total;
+    d->loadStatus = EFI_SUCCESS;
+    d->staged     = 1;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS drv_run_record(TND_DRIVER *d);   /* 定义在下面 */
+
+static int is_tnx(const TND_DRIVER *d) {
+    return d->imageBuf && d->imageSize >= 8 &&
+           *(const UINT64 *)d->imageBuf == TNX_MAGIC;
+}
+
+/* **阶段 A：只跑 EFI 驱动。**
+ *
+ * 文档：efidos.sys 里只列 EFI 驱动，由**固件**加载并运行。
+ * 所以这里就是 LoadImage + StartImage，一次做完，我们不写这些驱动。 */
+void drv_start_efi(void) {
+    int i;
+    for (i = 0; i < gCount; i++) {
+        TND_DRIVER *d = &gDrv[i];
+        if (!d->used || !d->staged) continue;
+        if (is_tnx(d)) continue;        /* TNX 驱动留到退出步骤 */
+        drv_run_record(d);
+    }
+}
+
+/* **退出步骤：TNX 驱动静默载入，只认领。**
+ *
+ * 映像进自己的窗口就不再移动；阶段 B 用 tnx_resume() 在同一个窗口里
+ * 再进一次入口，那次走 tnx_main()。此时固件还在 —— 认领要读的东西
+ * （BlockIO / 分区表 / 设备路径）都能拿到。 */
+void drv_claim_all(void) {
+    int i;
+    for (i = 0; i < gCount; i++) {
+        TND_DRIVER *d = &gDrv[i];
+        int code = 0;
+        EFI_STATUS s;
+        void *buf;
+
+        if (!d->used || !d->staged) continue;
+        if (!is_tnx(d)) continue;
+
+        buf = d->imageBuf;
+        log_puts("[log] drv: claim "); log_puts(d->path); log_puts("\r\n");
+
+        d->staged   = 0;
+        d->imageBuf = 0;
+        s = tnx_image(d->path, buf, d->imageSize, &code, 0);
+        d->claimed    = 1;
+        /* **记下这个驱动自己的窗口和入口。**
+         *
+         * 全局的 last_base/last_entry 只保留最后载入的那一个 —— 四个驱动
+         * 认领完之后它指向 AHCI，用它 resume 会让四个驱动全跑成 AHCI。
+         * 所以每个记录必须自己存一份。 */
+        d->tBase      = tnx_last_base();
+        d->tEntry     = tnx_last_entry();
+        d->loadStatus = s;
+        log_puts("[log] drv:   window="); log_hex(d->tBase);
+        log_puts(" entry="); log_hex(d->tEntry); log_puts("\r\n");
+
+        /* **「这不是驱动」要当成结论，不是当成错误。**
+         *
+         * 普通 TNX 被写进 DEVICE= 时，SDK 的缺省 tnx_devices 会打一行说明
+         * 并返回 TND_CLAIM_NOT_A_DRIVER —— 那是「别管我」，不是「我坏了」。
+         * 于是这里把它从启动列表里摘掉：不认领、阶段 B 也不运行。 */
+        if (code == TND_CLAIM_NOT_A_DRIVER) {
+            /* **它自己说「我是 APP，把我释放掉」。**
+             *
+             * 和 PE 头那段 stub 一个道理：程序自己说明身份，再请系统回收。
+             * 这里照办：窗口清零、记录从启动列表里摘掉。
+             *
+             * 注意这不记进 gFail —— 它不是失败，是「放错了地方」。 */
+            d->claimed = 0;
+            if (d->tBase && d->imageSize) {
+                t_memzero((void *)(UINTN)d->tBase, (UINTN)d->imageSize);
+            }
+            d->tBase = 0; d->tEntry = 0;
+            log_puts("[log] drv: "); log_puts(d->path);
+            log_puts(" is an APP -- image released, dropped from the boot list\r\n");
+        }
+        log_kv_u64("drv.claim.rc", (UINT64)code);
+    }
+}
+
+/* 阶段二：跑一条记录。 */
+static EFI_STATUS drv_run_record(TND_DRIVER *d) {
+    void *buf = d->imageBuf;
+    UINTN total = d->imageSize;
+    EFI_HANDLE h = 0;
+    EFI_STATUS s, ss;
+
+    if (!d->used) return EFI_SUCCESS;
+
+    /* **阶段 B 的入口。** 阶段 A 载入并认领过的，这里不读文件、不搬段，
+     * 直接再进一次入口 —— SDK 会派到 tnx_main()。 */
+    if (d->claimed) {
+        int code = 0;
+        EFI_STATUS rs;
+        d->claimed = 0;
+        log_puts("[log] drv: run "); log_puts(d->path); log_puts(" (stage B)\r\n");
+        rs = tnx_resume_at(d->tBase, d->tEntry, &code);
+        d->startStatus = rs;
+        d->handle = (EFI_HANDLE)1;
+        if (EFI_ERROR(rs)) { gFail++; return rs; }
+        gOk++;
+        return EFI_SUCCESS;
+    }
+
+    if (!d->staged) return EFI_SUCCESS;
+    d->staged = 0;
 
     /* ==== 是 TNX 就走 TNX 加载器，**不走固件** ====
-     *
-     * 这就是目标里那句「驱动以 TNX 形式加载，不再走固件 LoadImage」。
-     *
-     * **按内容判断，不按扩展名。** 扩展名是给人看的，魔术字才是事实 ——
-     * 一个叫 .EFI 的 TNX 也是 TNX。
-     *
-     * 位置选在**读完文件之后、LoadImage 之前**：文件已经读进来了，
-     * 不为了看一眼魔术字再去开一次。 */
+     * **按内容判断，不按扩展名。** 扩展名是给人看的，魔术字才是事实。
+     * 映像已经在内存里，直接交给 tnx_image —— 它接管这块缓冲。 */
     if (total >= 8 && *(const UINT64 *)buf == TNX_MAGIC) {
         int code = 0;
-        log_puts("[log] drv: TNX magic -> TNX loader (no LoadImage)\r\n");
-
-        /* **传 full 不传 path。** path 是配置里写的短名（NVME.TNX），
-         * 而这里已经把 "\EFI\TNDOS\DRIVERS\" 拼进去了；传短名的话
-         * 加载器会按默认路径找，找不到 —— 症状是 ENTRY-FAIL 而日志里
-         * 只字不提「没找到文件」。 */
-        s = tnx_load(full, &code, 0);       /* 它自己会再读一次文件 */
-        gEnv.BS->FreePool(buf);              /* 这份用不上了，还回去 */
-
+        log_puts("[log] drv: TNX magic -> TNX loader (from memory)\r\n");
+        d->imageBuf = 0;
+        s = tnx_image(d->path, buf, total, &code, 0);
         d->loadStatus  = s;
         d->startStatus = s;
-        d->imageSize   = total;
-        d->imageBuf    = 0;
-        /* **没有 LoadImage 就没有句柄。** 给个非 0 的哨兵位，好让 DRIVERS
-         * 的显示不把它当成加载失败 —— 但注释写清楚：这不是真的句柄。 */
         d->handle = (EFI_HANDLE)1;
-
         if (EFI_ERROR(s)) { gFail++; return s; }
         gOk++;
         return EFI_SUCCESS;
     }
 
     /* ==== 不是 TNX：这一步就是 "load fs0:\xxx.efi" ==== */
-    s = gEnv.BS->LoadImage(0 /*BootPolicy=FALSE*/, gEnv.ImageHandle, 0, buf, total, &h);
+    s = gEnv.BS->LoadImage(0, gEnv.ImageHandle, 0, buf, total, &h);
     d->loadStatus = s;
     if (EFI_ERROR(s) || !h) {
         con_puts("          !! LoadImage failed: "); con_puts(vfs_efi_error(s)); con_puts("\r\n");
         log_puts("[log] drv LoadImage status = "); log_hex((UINT64)s); log_puts("\r\n");
-        gEnv.BS->FreePool(buf); gFail++;
+        gEnv.BS->FreePool(buf); d->imageBuf = 0; gFail++;
         return s;
     }
 
-    /* 内存缓冲加载不继承设备句柄，补上 */
     {
         EFI_LOADED_IMAGE_PROTOCOL *li = 0;
         if (!EFI_ERROR(gEnv.BS->HandleProtocol(h, &gEfiLoadedImageProtocolGuid, (void **)&li)) && li)
@@ -380,8 +522,6 @@ EFI_STATUS drv_load(const char *path) {
     ss = gEnv.BS->StartImage(h, 0, 0);
     d->startStatus = ss;
     d->handle = h;
-    d->imageBuf = buf;
-    d->imageSize = total;
 
     if (EFI_ERROR(ss)) {
         con_puts("          !! driver entry returned: "); con_puts(vfs_efi_error(ss)); con_puts("\r\n");
@@ -392,6 +532,21 @@ EFI_STATUS drv_load(const char *path) {
     con_puts("          loaded "); con_u64(total); con_puts(" bytes, entry returned EFI_SUCCESS\r\n");
     gOk++;
     return EFI_SUCCESS;
+}
+
+/* 跑掉所有已经 stage 过的记录，按配置里的顺序。 */
+EFI_STATUS drv_start_all(void) {
+    for (int i = 0; i < gCount; i++) drv_run_record(&gDrv[i]);
+    return EFI_SUCCESS;
+}
+
+EFI_STATUS drv_stage(const char *path) { return drv_stage_1(path); }
+
+/* 单个文件：读 + 立刻跑（shell 的 LOAD 命令用）。 */
+EFI_STATUS drv_load(const char *path) {
+    EFI_STATUS s = drv_stage(path);
+    if (EFI_ERROR(s)) return s;
+    return drv_start_all();
 }
 
 void drv_report(void) {

@@ -62,6 +62,16 @@ int fb_set_wc(int on) {
     }
     if (gWcSlot >= 0) return 0;                   /* 已经开着 */
 
+    /* **固件可能已经把 MTRR 锁住了。**
+     *
+     * IA32_MTRR_DEF_TYPE 的 bit11 = lock。置位之后，再写任何一个可变 MTRR
+     * 都会 #GP —— 真机上就是这么崩的（异常里 instr 是 0F 30 = WRMSR）。
+     * **必须在写之前查，不能写完了再查**。 */
+    {
+        UINT64 d0 = fb_rdmsr(FB_MSR_MTRR_DEF);
+        if (d0 & (1ull << 11)) return -8;         /* MTRR locked by firmware */
+    }
+
     { UINT64 s = 1; while (s < size) s <<= 1; size = s; }   /* 上取到 2 的幂 */
     if (base & (size - 1)) return -5;             /* 闸 1：对不齐 —— 放弃，不硬凑 */
 

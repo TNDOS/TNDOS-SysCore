@@ -259,6 +259,7 @@ $TnxUnits = @(
     @{ Name = 'stress'; Src = (Join-Path $StressDir 'stress.c') },
     @{ Name = 'udtest'; Src = (Join-Path $SDK 'examples\udtest\udtest.c') },
     @{ Name = 'constest'; Src = (Join-Path $SDK 'examples\constest\constest.c') },
+    @{ Name = 'dp'; Src = (Join-Path $SDK '..\TNDOS-SysAPP\src\dp\dp.c') }
     @{ Name = 'md5';    Src = (Join-Path $StressSrc 'md5.c') },
     @{ Name = 'shim';   Src = (Join-Path $StressSrc 'shim.c') },
     @{ Name = 'aes';    Src = (Join-Path $StressSrc 'aes.c') },
@@ -282,7 +283,8 @@ $TnxPrograms = @(
     @{ Elf = 'hello';  Out = 'HELLO.TNX';  Objs = @('tndrt','hello') },
     @{ Elf = 'stress'; Out = 'STRESS.TNX'; Objs = @('tndrt','stress','md5','shim','aes','puff') },
     @{ Elf = 'udtest'; Out = 'UDTEST.TNX'; Objs = @('tndrt','udtest') },
-    @{ Elf = 'constest'; Out = 'CONSTEST.TNX'; Objs = @('tndrt','constest') }
+    @{ Elf = 'constest'; Out = 'CONSTEST.TNX'; Objs = @('tndrt','constest') },
+    @{ Elf = 'dp';       Out = 'DP.TNX';       Objs = @('tndrt','dp') }
 )
 foreach ($p in $TnxPrograms) {
     $objs = @()
@@ -382,7 +384,26 @@ if ($CMDS -and (Test-Path (Join-Path $CMDS 'bin'))) {
     Write-Host "  [cmd] PEDEMO.EXE / DOSDEMO.EXE  (EXECOM samples)"
 }
 
-foreach ($f in 'efidos.sys','config.sys','autoexec.bat','HELLO.TXT','TNDOS.TXT') {
+  # ---- build stamp ----------------------------------------------------
+  # Why bother: "is the image I just booted actually the one I built?" keeps
+  # coming up. A VHD is a derived artefact -- VMware takes a handle on it when
+  # the VM starts, and a suspended VM keeps the old one regardless of what is
+  # on disk afterwards. Rather than guess, let the image say so itself:
+  #
+  #     type BUILD.TXT
+  $stamp = @(
+    'TNDDOS build stamp'
+    ('built    ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+    ('version  ' + $ver)
+    ('kernel   ' + $(if (Test-Path (Join-Path $TndDir 'kernel.efi')) { (Get-Item (Join-Path $TndDir 'kernel.efi')).Length } else { 0 }) + ' bytes')
+    ('host     ' + $env:COMPUTERNAME)
+    ''
+    'If the time above is not what you expect, you booted an older image.'
+  )
+  Set-Content -Path (Join-Path $TndDir 'BUILD.TXT') -Value $stamp -Encoding ASCII
+  Write-Host '  [ cp ] BUILD.TXT  (build stamp)'
+
+foreach ($f in 'efidos.sys','config.sys','autoexec.bat','autotnxr.bat','HELLO.TXT','TNDOS.TXT') {
     $s = Join-Path $Root (Join-Path 'boot' $f)
     if (Test-Path $s) { Copy-Item $s (Join-Path $TndDir $f) -Force; Write-Host ("  [ cp ] " + $f) }
 }

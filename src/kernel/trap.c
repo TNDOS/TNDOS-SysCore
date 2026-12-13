@@ -242,6 +242,10 @@ void trap_common(UINT64 vec, UINT64 *frame, UINT64 *gprs) {
         log_kv_u64("pf.gapi.entry",   w.Entry);
         log_kv_u64("pf.gapi.phys",    w.Phys);
     }
+  /* **异常时立刻停止批量刷新。**
+   * 否则错误信息进了影子缓冲却不上屏，屏幕停在上一帧 —— 看起来就是卡死，
+   * 而这恰恰是最需要看见细节的时候。 */
+  con_fb_defer(0);
 
     con_puts("\r\n\r\n  *** CPU EXCEPTION ***\r\n");
     con_puts("      vector : "); con_u64(vec);
@@ -250,6 +254,26 @@ void trap_common(UINT64 vec, UINT64 *frame, UINT64 *gprs) {
     con_puts("      RIP    : "); con_hex(frame[1]); con_puts("\r\n");
     con_puts("      CS     : "); con_hex(frame[2]); con_puts("\r\n");
     con_puts("      RFLAGS : "); con_hex(frame[3]); con_puts("\r\n");
+
+      /* **把 RIP 变成「在哪个模块、哪条指令」。**
+       * 真机上一次 GP 只给了 RIP，光看一个十六进制地址没法定位。
+       * 指令字节能直接区分 wrmsr(0F 30) / rdmsr(0F 32) / 非法段装载 之类；
+       * 模块归属靠内核对「内核基址 + TNX 窗口」的判断。 */
+      {
+          UINT64 rip = (UINT64)frame[1];
+          const UINT8 *code = (const UINT8 *)(UINTN)rip;
+          int k;
+          con_puts("      instr  : ");
+          for (k = 0; k < 8; k++) {
+              con_hex((UINT64)code[k]); con_puts(" ");
+          }
+          con_puts("\r\n");
+          con_puts("      where  : ");
+          if (rip >= TNX_PROG_BASE && rip < TNX_PROG_BASE + TNX_WINDOW_SIZE) con_puts("TNX program window");
+          else if (rip >= TNX_DRIVER_BASE && rip < TNX_DRIVER_BASE + TNX_WINDOW_SIZE) con_puts("TNX driver window");
+          else con_puts("kernel or firmware");
+          con_puts("   rip="); con_hex(rip); con_puts("\r\n");
+      }
     if (vec == 14) {
         PAGING_WALK w;
         con_puts("      CR2    : "); con_hex(gTrapCr2);

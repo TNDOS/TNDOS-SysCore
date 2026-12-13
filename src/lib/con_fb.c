@@ -95,14 +95,28 @@ static void fb_blit_glyph(UINTN cx, UINTN cy, const UINT8 *gl, UINTN gw, UINTN g
     UINTN r, c, n = dw;
 
     if (px + n > gFb.width) n = gFb.width - px;      /* 右边缘裁掉，别越界写 */
-    for (r = 0; r < gFb.cellH; r++) {
-        UINTN sy = (gh == gFb.cellH) ? r : (r * gh) / gFb.cellH;
-        const UINT8 *srow = gl + sy * rb;
-        UINT32 *line = gFb.fb + (py + r) * gFb.stride + px;
-        for (c = 0; c < n; c++) {
-            UINTN sx = (dw == gw) ? c : (c * gw) / dw;
-            UINT8 bit = (UINT8)((srow[sx >> 3] >> (7 - (sx & 7))) & 1);
-            line[c] = bit ? fg : bg;
+
+    /* **把「第 c 列对应字形第几列」提前算好。**
+     *
+     * 原来这行在像素循环里：sx = (c * gw) / dw —— 每个像素一次整数除法。
+     * 一格 24x12 就是 288 次除法，整屏 2000 格 = 57 万次；真机上这才是
+     * 「滚一行要很久」的 CPU 侧主因（而 UC 帧缓冲是内存侧主因，两者要分开量）。
+     *
+     * 横向不缩放时（dw == gw）直接用 c，连表都不用。 */
+    {
+        static UINT16 sxmap[512];
+        UINTN useMap = (dw != gw) && n <= 512;
+        if (useMap) for (c = 0; c < n; c++) sxmap[c] = (UINT16)((c * gw) / dw);
+
+        for (r = 0; r < gFb.cellH; r++) {
+            UINTN sy = (gh == gFb.cellH) ? r : (r * gh) / gFb.cellH;
+            const UINT8 *srow = gl + sy * rb;
+            UINT32 *line = gFb.fb + (py + r) * gFb.stride + px;
+            for (c = 0; c < n; c++) {
+                UINTN sx = useMap ? sxmap[c] : c;
+                UINT8 bit = (UINT8)((srow[sx >> 3] >> (7 - (sx & 7))) & 1);
+                line[c] = bit ? fg : bg;
+            }
         }
     }
 }
@@ -210,6 +224,68 @@ static void fb_copy_nt(UINT32 *dst, const UINT32 *src, UINTN bytes) {
 static UINT64 t_irq_save(void);
 static void   t_irq_restore(UINT64 f);
 
+/* **滚屏不再搬像素。**
+ *
+ * 原来每换一行就搬一次整屏（1920x1080 约 8 MB），还敢在关中断的情况下搬。
+ * 现在：只把字符影子缓冲上移、清掉最后一行，然后置一个「需要重画」标记；
+ * 真正的像素重画集中到 con_fb_sync() —— 由 shell 在「出提示符 / 等键盘」时调用。
+ *
+ * 效果：连续输出 100 行 = 1 次整屏重画，而不是 100 次。 */
+static int gRepaintNeeded = 0;
+
+/* **脏行位图。** 滚屏会让所有行都变脏，但 `dir`、`type` 这类局部更新
+ * 只碰少数几行 —— 整屏重画 2000 格 vs 只画变的那几行，差一个数量级。 */
+#define FB_MAX_ROWS_BITS 256
+static UINT8 gDirtyRows[FB_MAX_ROWS_BITS / 8];
+static void dirty_row(UINTN y) { if (y < FB_MAX_ROWS_BITS) gDirtyRows[y >> 3] |= (UINT8)(1u << (y & 7)); }
+static void dirty_all(void) { UINTN i; for (i = 0; i < sizeof(gDirtyRows); i++) gDirtyRows[i] = 0xFF; }
+static void dirty_clear(void) { UINTN i; for (i = 0; i < sizeof(gDirtyRows); i++) gDirtyRows[i] = 0; }
+static int  dirty_get(UINTN y) { return (y < FB_MAX_ROWS_BITS) && (gDirtyRows[y >> 3] & (1u << (y & 7))); }
+static UINTN gScrollCount = 0;    /* 逻辑滚屏次数 */
+static UINTN gPresentCount = 0;   /* 整屏重画次数 */
+
+static void fb_present_all(void) {
+    UINTN cx, cy;
+    if (!gFb.ok) return;
+    for (cy = 0; cy < gFb.rows; cy++)
+        for (cx = 0; cx < gFb.cols; cx++) fb_draw_cell(cx, cy);
+}
+
+/* 批处理期间不要逐次重画 —— 脚本每一行都会调 con_puts，
+ * 每次重画一次整屏就等于没优化。 */
+static int gDefer = 0;
+void con_fb_defer(int on) { gDefer = on; if (!on) con_fb_sync(); }
+
+void con_fb_stats(UINTN *scrolls, UINTN *presents) {
+    if (scrolls)  *scrolls  = gScrollCount;
+    if (presents) *presents = gPresentCount;
+}
+
+void con_fb_sync(void) {
+    if (!gFb.ok) return;
+
+    /* 批处理期间不是完全不刷 —— 那样开机若卡住就是一片黑。
+     * 折中：每累积 32 次滚屏才真正重画一次；结束批处理时强制刷。 */
+    {
+        static UINTN lastAt = 0;
+        if (gDefer && gPresentCount > 0 && (gScrollCount - lastAt) < 32) return;
+        lastAt = gScrollCount;
+    }
+
+    if (!gRepaintNeeded) {
+        /* 没有滚屏、但可能有脏行（光标移动等）：整屏重画一次也比分不清强。 */
+        UINTN i, any = 0;
+        for (i = 0; i < sizeof(gDirtyRows); i++) if (gDirtyRows[i]) { any = 1; break; }
+        if (!any) return;
+    }
+
+    fb_present_all();
+    gPresentCount++;
+    gRepaintNeeded = 0;
+    dirty_clear();
+    fb_draw_cursor(gFb.cursorOn);
+}
+
 static void fb_scroll(void) {
     UINT64 irqf;
 
@@ -229,26 +305,17 @@ static void fb_scroll(void) {
         gFb.shadow[o].Attr = (UINT32)gFb.attr;
     }
 
-    /* **帧缓冲整体上移 cellH 个像素行，而不是重画所有格子。**
-     *
-     * 原来这里是全屏重画：160x50 = 8000 格，每格一次 21427 个字形的二分查找
-     * （约 15 次比较）+ 128 次像素写。启动 97 行、约 50 次滚动 —— 上千万次像素写，
-     * 所以自己的控制台滚动明显比固件的慢。
-     *
-     * 但滚动根本不含"重新排版"：内容就是整体上移了 cellH 个像素行。
-     * 一次内存搬移就够了，然后只重画最后一行格子（160 格）。
-     * 内存是从高地址往低地址搬，正向拷贝不会被自己覆盖。 */
-    {
-        UINTN stride = gFb.stride;
-        UINTN shift  = (UINTN)gFb.cellH * stride;
-        UINTN keep   = (UINTN)(gFb.rows - 1) * gFb.cellH * stride;
-        /* **这段是滚屏的热点。** 用非临时存储搬，别用普通 memcpy ——
-         * 普通拷贝在未开 write-combining 的帧缓冲上慢一个数量级。 */
-        if (keep) fb_copy_nt(gFb.fb, gFb.fb + shift, keep * sizeof(UINT32));
-    }
-    for (UINTN cx = 0; cx < gFb.cols; cx++) fb_draw_cell(cx, gFb.rows - 1);
-
+    /* **不再搬像素块。** 整屏重画留给 con_fb_sync()：连续输出 100 行只重画一次，
+     * 而不是每换一行搬 8 MB。中断保护范围也随之缩到只剩 shadow 的 memcpy。 */
     t_irq_restore(irqf);
+
+    gScrollCount++;
+
+    /* **批处理期间也要偶尔刷一次。** 完全等到结尾刷，开机若卡住就是一片黑，
+     * 那时连「卡在哪一行」都看不见了。每 32 行刷一次：肉眼跟得上，代价 1/32。 */
+    if (gDefer && (gScrollCount % 32) == 0) con_fb_sync();
+    gRepaintNeeded = 1;   /* 像素留到 con_fb_sync() 统一重画 */
+    dirty_all();          /* 整屏都挪了，每一行都脏 */
 }
 
 /* ------------------------------------------------------------------ 接口 */
@@ -335,6 +402,36 @@ static int fb_init(void) {
         return 0;
     }
     if (!gop->Mode || !gop->Mode->Info) { log_puts("[log] con_fb: no mode info\r\n"); return 0; }
+
+    /* **自己挑一个「够用且小」的模式。**
+     *
+     * 固件常给笔记本原生分辨率（2730x1536 = 一屏 16 MB）。文本控制台不需要
+     * 那么多像素：每滚一行要写满整屏，16 MB 的不可缓存写是秒级的。
+     * 挑宽度 <= 1280 的最大模式；挑不到就保持固件给的，不猜。 */
+    if (gop->Mode && gop->Mode->MaxMode && gop->QueryMode && gop->SetMode) {
+        UINT32 best = 0, bestW = 0, bestH = 0, i2;
+        for (i2 = 0; i2 < gop->Mode->MaxMode; i2++) {
+            EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *mi2 = 0;
+            UINTN sz2 = 0;
+            if (EFI_ERROR(gop->QueryMode(gop, i2, &sz2, &mi2)) || !mi2) continue;
+            if (mi2->HorizontalResolution > 1280 || mi2->VerticalResolution > 800) continue;
+            if (mi2->PixelFormat == PixelBltOnly) continue;
+            if (mi2->HorizontalResolution > bestW ||
+                (mi2->HorizontalResolution == bestW && mi2->VerticalResolution > bestH)) {
+                bestW = mi2->HorizontalResolution;
+                bestH = mi2->VerticalResolution;
+                best  = i2;
+            }
+        }
+        if (bestW && gop->Mode->Info &&
+            (gop->Mode->Info->HorizontalResolution > bestW)) {
+            EFI_STATUS st2 = gop->SetMode(gop, best);
+            con_puts("");   /* 此时控制台还没准备好，只记日志 */
+            log_puts("[log] con_fb: picked a smaller mode ");
+            log_u64(bestW); log_puts("x"); log_u64(bestH);
+            log_puts(st2 == 0 ? "  ok\r\n" : "  SetMode failed\r\n");
+        }
+    }
     info = gop->Mode->Info;
 
     if (info->PixelFormat == PixelBltOnly) {
@@ -505,6 +602,9 @@ static void fb_write(const char *s, UINTN n) {
         }
         fb_put_cp(cp);
     }
+    /* 交互模式下（一次 con_puts 就回来）在这里补一次重画；
+     * 批处理脚本里由 shell 在结尾调用 con_fb_sync()，这里也是幂等的。 */
+    if (!gDefer) con_fb_sync();   /* 批处理期间不重画 */
     fb_draw_cursor(gFb.cursorOn);
 }
 
@@ -665,11 +765,23 @@ UINT64 fb_bench(void) {
     if (!gFb.ok) return 0;
     n = (4ull << 20) / 4;
     if (n > (UINT64)gFb.stride * gFb.height) n = (UINT64)gFb.stride * gFb.height;
-    __asm__ __volatile__("mfence" ::: "memory");
-    a = __builtin_ia32_rdtsc();
+    /* **用 asm 读 TSC。** __builtin_ia32_rdtsc() 在这里返回 0（量出来
+     * 前后都是 0，看起来像「快到测不出来」，其实是没读到）。 */
+    {
+        unsigned lo, hi;
+        __asm__ __volatile__("mfence" ::: "memory");
+        __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+        a = ((UINT64)hi << 32) | (UINT64)lo;
+    }
     for (i = 0; i < n; i++) gFb.fb[i] = 0x00112233u;
-    __asm__ __volatile__("mfence" ::: "memory");
-    b = __builtin_ia32_rdtsc();
+    {
+        unsigned lo, hi;
+        /* **必须先 sfence。** WC 的写在 CPU 里还躺着，直接读 TSC 会量出
+         * 「比实际快得多」的数字 —— 这条是外援指出的，确实是我漏了。 */
+        __asm__ __volatile__("sfence" ::: "memory");
+        __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+        b = ((UINT64)hi << 32) | (UINT64)lo;
+    }
     return b - a;
 }
 

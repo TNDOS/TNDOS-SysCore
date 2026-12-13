@@ -12,6 +12,20 @@
  * ==========================================================================*/
 #include "tnd.h"
 
+/* 帧缓冲 WC 的结果，留给 shell 再打一次（启动时那一行会被后面的输出顶掉）。 */
+static int    gFbWcOk = -1;      /* -1 未测，0 关闭，1 开启 */
+static UINT64 gFbB0 = 0, gFbB1 = 0;
+
+void fb_wc_report(void) {
+    if (gFbWcOk < 0) return;
+    con_puts("  fb: WC ");
+    con_puts(gFbWcOk ? "ON " : "** OFF ** ");
+    con_puts(" 4MiB "); con_u64(gFbB0);
+    con_puts(" -> "); con_u64(gFbB1); con_puts(" ticks");
+    if (!gFbWcOk) con_puts("   (MTRR refused; framebuffer uses big pages)");
+    con_puts("\r\n");
+}
+
 static void kernel_banner(void) {
     con_puts("\r\n");
     con_puts("  ============================================================\r\n");
@@ -130,10 +144,116 @@ static void bs_install_takeover(void) {
  *
  * 返回值：0 = 成功（此时 gBsGone = 1），-1 = 失败（Boot Services 仍然可用）。
  * ==========================================================================*/
+/* ============================================================================
+ * 交接区 —— 跨 exitboot 的唯一合法载体
+ *
+ * 规则只有三条：
+ *   1  只放 POD 数据，不放指针（引用别处必须用相对本块的偏移）
+ *   2  同名槽位不许覆盖，重复就是失败
+ *   3  每个槽位都要有人取走；边界处和阶段 B 结束时各记一次账
+ *
+ * 为什么不能放指针：边界之后固件的内存池全部作废，一个指向固件内存的指针
+ * 在那边就是野指针 —— 而它不会当场崩，会在某个完全无关的时刻崩。
+ *
+ * 为什么放在内核自己的 .bss 里：内核映像的内存是我们自己的，exitboot 不会回收，
+ * 也不用去求 PMM 分配。交接区要的是「地址不变」，这是最省事的做法。
+ * ==========================================================================*/
+#define TND_HO_SLOTS 16
+#define TND_HO_MAX   1024
+typedef struct {
+    char   Tag[16];
+    UINT32 Len;
+    UINT32 Used;      /* 1 = 有人写了 */
+    UINT32 Taken;     /* 1 = 有人取过 */
+    UINT8  Data[TND_HO_MAX];
+} TND_HO_SLOT;
+
+static struct {
+    UINT32 Magic, Version, Count;
+    TND_HO_SLOT Slot[TND_HO_SLOTS];
+} gHandoff;
+
+int handoff_init(void) {
+    t_memzero(&gHandoff, sizeof(gHandoff));
+    gHandoff.Magic = 0x484F4E44u;   /* 'HOND' */
+    gHandoff.Version = 1;
+    return 1;
+}
+
+static TND_HO_SLOT *ho_find(const char *tag) {
+    int i;
+    for (i = 0; i < TND_HO_SLOTS; i++) {
+        if (!gHandoff.Slot[i].Used) continue;
+        if (!t_strcmp(gHandoff.Slot[i].Tag, tag)) return &gHandoff.Slot[i];
+    }
+    return 0;
+}
+
+int handoff_put(const char *tag, const void *src, UINT32 len) {
+    int i;
+    if (!tag || !*tag || !src || !len) return -1;
+    if (t_strlen(tag) >= sizeof(gHandoff.Slot[0].Tag)) return -1;
+    if (len > TND_HO_MAX) return -1;
+    if (ho_find(tag)) return -2;                  /* 重名不覆盖 */
+    for (i = 0; i < TND_HO_SLOTS; i++) {
+        TND_HO_SLOT *s = &gHandoff.Slot[i];
+        if (s->Used) continue;
+        t_strcpy(s->Tag, tag);
+        s->Len = len; s->Used = 1; s->Taken = 0;
+        t_memcpy(s->Data, src, (UINTN)len);
+        gHandoff.Count++;
+        log_puts("[log] handoff: put "); log_puts(tag);
+        log_puts("  "); log_u64((UINT64)len); log_puts(" bytes\r\n");
+        return 0;
+    }
+    return -3;                                    /* 表满 */
+}
+
+int handoff_get(const char *tag, void *dst, UINT32 cap) {
+    TND_HO_SLOT *s = ho_find(tag);
+    if (!s || !dst) return -1;
+    if (s->Len > cap) return -2;
+    t_memcpy(dst, s->Data, (UINTN)s->Len);
+    s->Taken = 1;
+    log_puts("[log] handoff: get "); log_puts(tag);
+    log_puts("  "); log_u64((UINT64)s->Len); log_puts(" bytes\r\n");
+    return (int)s->Len;
+}
+
+/* 记账：谁留了东西没人取，就在这里说出来。 */
+void handoff_sweep(const char *when) {
+    int i;
+    UINT32 left = 0;
+    for (i = 0; i < TND_HO_SLOTS; i++) {
+        TND_HO_SLOT *s = &gHandoff.Slot[i];
+        if (!s->Used) continue;
+        if (s->Taken) continue;
+        left++;
+        log_puts("[log] handoff: UNCLAIMED "); log_puts(s->Tag);
+        log_puts("  "); log_u64((UINT64)s->Len); log_puts(" bytes\r\n");
+    }
+    log_puts("[log] handoff: sweep at "); log_puts(when);
+    log_puts("  slots="); log_u64((UINT64)gHandoff.Count);
+    log_puts("  unclaimed="); log_u64((UINT64)left); log_puts("\r\n");
+}
+
+UINT32 tnd_caps(void) {
+    UINT32 c = 0;
+    if (!gBsGone) c |= TND_CAP_FW_FS | TND_CAP_FW_POOL;
+    c |= TND_CAP_FB;
+    if (blk_count() > 0) c |= TND_CAP_BLK;
+    c |= TND_CAP_HANDOFF;
+    return c;
+}
+
+const void *tnd_fw_table(void) { return gBsGone ? 0 : (const void *)gEnv.ST; }
+void       *tnd_fw_image_handle(void) { return gBsGone ? 0 : (void *)gEnv.ImageHandle; }
+
 int boot_exit(void) {
     EFI_STATUS st = EFI_DEVICE_ERROR;      /* 只是初值；循环里会被覆盖 */
     void  *map  = 0;
     UINTN  descSize = 0;
+    UINTN  mapCap = 0;
     UINT32 descVer = 0;
     int    tries;
 
@@ -151,79 +271,196 @@ int boot_exit(void) {
     }
     log_puts("[log] boot_exit: console is ours (fb)\r\n");
 
+    /* **帧缓冲标 WC + 当场量一次。**
+     *
+     * 真机上「慢」有两层原因，必须分开量：
+     *   1  帧缓冲是 UC —— 每像素一次总线事务，滚屏到秒级（MTRR 解决）
+     *   2  已经是 WC，但字形绘制太贵（我们刚把内循环的除法拿掉了）
+     * 这里量的是「4 MiB 顺序写」的 TSC 增量，前后对比就是 WC 的收益。
+     *
+     * 必须在 fb 后端接管之后 —— 之前 gFb 还没初始化，量出来是 0。 */
+    {
+        UINT64 before, after;
+        int wc;
+
+        before = fb_bench();              /* 还没开 WC */
+
+        /* **先试 MTRR；被拒就换 PAT。**
+         *
+         * MTRR 要求范围是 2 的幂、且不能盖到普通内存 —— 真机常常两条都不满足
+         * （QEMU 里就是被拒的：fb.wc = 1）。PAT 只改我们自己页表里那几页，
+         * 没有这些约束，所以它是主路，MTRR 只是便宜的优先尝试。 */
+        wc = fb_set_wc(1);
+        log_kv_u64("fb.mtrr", (UINT64)(wc == 0 ? 1 : 0));
+        if (wc != 0) {
+            UINT64 fbBase = 0, fbSize = 0;
+            int infoOk = fb_info(&fbBase, &fbSize);
+            log_kv_u64("fb.info", (UINT64)infoOk);
+            log_kv_u64("fb.base", fbBase);
+            log_kv_u64("fb.size", fbSize);
+            if (infoOk && paging_map_wc(fbBase, fbSize))
+                wc = 0;                   /* 用 PAT 办到了 */
+        }
+
+        after = fb_bench();               /* 开了之后 */
+
+        log_kv_u64("fb.wc", (UINT64)(wc == 0 ? 1 : 0));
+        log_kv_u64("fb.bench_before", before);
+        log_kv_u64("fb.bench_after",  after);
+        gFbWcOk = (wc == 0) ? 1 : 0;   /* 留给 shell 在提示符处再打一次 */
+        gFbB0 = before; gFbB1 = after;
+
+        /* **屏幕上给一行结论 + 毫秒。**
+         *
+         * 没有这一行，真机上「卡」就只能靠猜：是帧缓冲没开 WC（内存侧），
+         * 还是字形绘制太贵（CPU 侧）。4 MiB 的写入耗时就是判据 ——
+         * 滚一行大约是一次整屏的写入量，所以这个数字直接对应「滚起来多慢」。 */
+        {
+            UINT64 t0 = t_time_ms();
+            fb_bench();
+            {
+                UINT64 ms = t_time_ms() - t0;
+                con_puts("  fb: WC ");
+                con_puts(wc == 0 ? "ON " : "** OFF ** ");
+                con_puts(" 4MiB "); con_u64(before);
+                con_puts(" -> "); con_u64(after); con_puts(" ticks, ");
+                con_u64(ms); con_puts(" ms");
+                if (wc != 0) con_puts("   (MTRR refused; framebuffer uses big pages)");
+                con_puts("\r\n");
+            }
+        }
+    }
+
     /* 2  时基必须在退出前校好。 */
     t_time_init();
     log_puts("[log] boot_exit: timer ready\r\n");
 
-    /* 3  循环重取 + 退出。 */
-    for (tries = 0; tries < 8; tries++) {
-        UINTN sz = 0, key = 0;
+    /* 3  **只分配一次，然后「取表 -> 立刻调用」。**
+     *
+     * 两条规矩，都是踩出来的：
+     *   1  取表和调用之间**一个字都不能输出** —— 打印会让 MapKey 失效
+     *   2  **不要每轮都 AllocatePool/FreePool** —— 分配本身就在改内存图，
+     *      于是每一轮的 key 都过期，永远对不上
+     *
+     * 原来这两条都违反了：con_puts(" C") 就夹在取表和调用之间，而且每轮
+     * 重新分配一次缓冲。真机上表现就是屏幕上只有 A B C D、然后一直重试。 */
+    {
+        UINTN sz0 = 0, key0 = 0;
 
-        /* 日志必须在**取表之前**打完 —— 见下面 ExitBootServices 那一段的注释。 */
-        log_puts("[log] boot_exit: try "); log_u64((UINT64)tries);
-        log_puts(" -- getting the map, then calling ExitBootServices\r\n");
-        gEnv.BS->GetMemoryMap(&sz, 0, &key, &descSize, &descVer);
-        /* **屏幕标记，不是串口日志。**
-         *
-         * 串口那条路走固件的 SerialIo 协议，它**会分配内存**，于是 MapKey 失效。
-         * 而控制台（fb 后端）只往帧缓冲画像素，**不分配** —— 所以它既可以当
-         * 进度标记，又不会把要测的东西弄坏。
-         *
-         *   A = 取完大小   B = 池分配好了   C = 拿到最终 key
-         *   D = ExitBootServices 回来了
-         *
-         * 最后看到哪个字母，就知道死在它后面那一步。 */
-        con_puts("[boot_exit] A");
-        sz += descSize * 2;                      /* 余量：两次调用之间会变大 */
+        gEnv.BS->GetMemoryMap(&sz0, 0, &key0, &descSize, &descVer);
+        sz0 += descSize * 16;                 /* 留足：固件的事件/驱动可能还在加项 */
         map = 0;
-        if (EFI_ERROR(gEnv.BS->AllocatePool(EfiLoaderData, sz, &map)) || !map) {
-            con_puts(" X(pool failed)");
-            map = 0;
-            break;
+        if (EFI_ERROR(gEnv.BS->AllocatePool(EfiLoaderData, sz0, &map)) || !map) {
+            con_puts("\r\n  ** boot_exit: cannot allocate the memory-map buffer **\r\n");
+            log_puts("[log] boot_exit: map buffer allocation FAILED\r\n");
+            return -1;
         }
-        con_puts(" B");
-        st = gEnv.BS->GetMemoryMap(&sz, map, &key, &descSize, &descVer);
-        con_puts(" C");
-        if (!EFI_ERROR(st)) {
-            /* ============================================================
-             * **这两句之间一个字节的输出都不能有。**
-             *
-             * EDK2 里 MapKey 是一个**每改一次内存图就自增的计数器**。而打印
-             * 会分配内存（固件的 SerialIo / ConOut 都走 AllocatePool），于是
-             * 刚取到的 key 立刻失效 —— ExitBootServices 拿到的是一个过期的值。
-             *
-             * 这一条是查资料查到的，不是猜的（LKML "UEFI EBS() failures on
-             * Lenovo T14s"）：
-             *   "I do get the feeling that efi_printk() contributes to the
-             *    memory map"
-             *
-             * 我们原来就在这里打了一句 "calling ExitBootServices..." ——
-             * 而且**每一轮重试都再打一句**，所以永远对不上，看上去就是卡死。
-             *
-             * 另外按那个帖子的提示：重试时把 key 递增一下，是个便宜的后手。
-             * ============================================================ */
-            /* **这里只能传 key。** 别学 LKML 帖子里那个 "increasing the map key
-             * each time" —— 那是诊断实验的写法（用来证明 key 是不是问题），
-             * 不是在正式代码里该干的事。传一个错的 key 只会让失败更难查。 */
-            st = gEnv.BS->ExitBootServices(gEnv.ImageHandle, key);
-            con_puts(" D");
-            if (!EFI_ERROR(st)) {
-                gBsGone = 1;
-                /* **把服务表换成桩。** 这一步必须在成功之后做 ——
-                 * 上面那个重试循环还要用真的 BS。 */
-                log_puts("[log] boot_exit:   success -- installing takeover table\r\n");
-                bs_install_takeover();
-                log_puts("[log] boot_exit:   takeover table installed\r\n");
-                return 0;
-            }
-        }
-        gEnv.BS->FreePool(map);
-        map = 0;
+        mapCap = sz0;
+        log_puts("[log] boot_exit: map buffer "); log_u64((UINT64)mapCap);
+        log_puts(" bytes, calling ExitBootServices up to 32 times\r\n");
     }
-    if (map) gEnv.BS->FreePool(map);
 
-    log_puts("[log] boot_exit: FAILED (boot services still alive)\r\n");
+    for (tries = 0; tries < 32; tries++) {
+        UINTN sz = mapCap, key = 0;
+
+        /* ---- 这两句之间什么都不做 ---- */
+        st = gEnv.BS->GetMemoryMap(&sz, map, &key, &descSize, &descVer);
+        if (!EFI_ERROR(st)) st = gEnv.BS->ExitBootServices(gEnv.ImageHandle, key);
+
+        if (!EFI_ERROR(st)) {
+            /* 成功。**从这里开始才允许输出。** */
+            con_puts(" E");
+            gBsGone = 1;
+            log_puts("[log] boot_exit:   success on try "); log_u64((UINT64)tries); log_puts("\r\n");
+
+            bs_install_takeover();
+            con_puts(" F");
+            log_puts("[log] boot_exit:   takeover table installed\r\n");
+
+            /* 强制作废：固件世界里剩下的句柄全部关掉并记账。 */
+            api_teardown();
+            con_puts(" G");
+            log_puts("[log] boot_exit:   sweep -- firmware handles closed\r\n");
+            handoff_sweep("exitboot");
+            con_puts(" H\r\n");
+            return 0;
+        }
+
+        /* 失败：**在调用之后**才输出，并把这轮的关键值留一行。 */
+        con_puts(" X(try "); con_u64((UINT64)tries);
+        con_puts(") st="); con_hex((UINT64)st);
+        if (st == EFI_BUFFER_TOO_SMALL && sz > mapCap) {
+            /* 表长大了：只能重新分配一次，下一轮继续。 */
+            con_puts(" (need "); con_u64((UINT64)sz); con_puts(")");
+            gEnv.BS->FreePool(map);
+            map = 0;
+            if (EFI_ERROR(gEnv.BS->AllocatePool(EfiLoaderData, sz, &map)) || !map) {
+                con_puts(" ** grow failed **\r\n");
+                return -1;
+            }
+            mapCap = sz;
+        }
+    }
+
+    con_puts("\r\n  ** ExitBootServices FAILED after 32 tries -- still in the firmware world **\r\n");
+    con_puts("  (the X(try n) st=... lines above say why)\r\n");
+    log_puts("[log] boot_exit: FAILED after 32 tries (boot services still alive)\r\n");
     return -1;
+}
+
+/* ============================================================================
+ * **阶段 B：边界之后的全部硬件工作。**
+ *
+ * 阶段 A（固件世界）只做「读」：读 efidos.sys、config.sys、把驱动映像读进内存、
+ * 跑 autoexec.bat。**一个驱动都不启动** —— 因为一启动就复位控制器，固件挂着的
+ * 那个卷当场作废，后面任何一次读文件都会得到 EFI_MEDIA_CHANGED（实测 VMware 与
+ * VirtualBox 都是同一个文件、同一句话）。
+ *
+ * 边界之后就反过来：不许碰固件，只许碰自己的东西。顺序也就是依赖顺序：
+ *     驱动启动 -> 块设备 -> DP 切分区 -> 挂卷 -> 重建盘符
+ * ==========================================================================*/
+
+void phase_b(void) {
+    static int done = 0;
+    int rc = 0;
+    EFI_STATUS s;
+    (void)rc; (void)s;
+
+    /* **幂等。** 阶段 B 有两个入口：autoexec 里的 EXITBOOT（脚本驱动），
+     * 以及 kernel 在 shell_preboot 之后的那次检查。两个都会走到这里，
+     * 而驱动重启、重复挂卷都不是无害的 —— 所以只让第一次生效。 */
+    if (done) { log_puts("[log] phase_b: already done, skipping\r\n"); return; }
+    done = 1;
+
+    log_puts("[log] phase_b: begin (boot services are gone)\r\n");
+    /* **阶段 B 也保持批量刷新。**
+     * 你的笔记本上一次整屏重画是 16 MB 的不可缓存写（可能几秒），
+     * 阶段 B 若每行都刷，几百行就是几分钟 —— 看起来就是卡死。
+     * 只在「出提示符」和「异常」时刷，那两个地方才需要人看。 */
+
+    /* 1) 启动驱动。映像都是阶段 A 读进内存的，这里不再碰文件系统。 */
+    drv_start_all();
+
+    /* 2) 分区：DP.TNX 现在是一个**驱动**（config.sys 里 DEVICE=DP.TNX），
+     * 在 drv_start_all() 里按顺序跑完，不在这里单独调。
+     *
+     * 它必须排在块驱动之后 —— 它要读别人的块设备。
+     */
+
+
+    /* 3) 挂卷。 */
+    fat_mount_any();
+
+    /* 4) 盘符表重建。
+     *
+     * vfs_init 跑的时候块设备还是 0（驱动现在要到阶段 B 才启动），所以那时只
+     * 建出 C: —— 而且那个 C: 背后是固件 SFS。卷挂上之后必须重建一次。
+     *
+     * 重建只动盘符表，不碰 cwd。 */
+    vfs_remount();
+
+    /* 5) 报告。放在这里才有意义：现在驱动才真的启动过。 */
+    drv_report();
 }
 
 EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
@@ -242,6 +479,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
 
     log_init(SystemTable);
     log_puts("[log] === kernel.efi entry ===\r\n");
+    handoff_init();     /* 交接区在任何 put 之前就位 */
     log_kv("kernel.version", TND_VERSION);
 
     kernel_banner();
@@ -257,34 +495,15 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     con_puts("  OK\r\n");
 
     /* ---- 3) init kernel modules in order ---- */
+    /* 启动输出很多：批处理 + 每 20 次滚屏刷一次，别每行整屏重画。 */
+    con_fb_defer(1);   /* 启动阶段也走批处理 */
     module_init_all();
 
-    /* ---- 3b) 帧缓冲开 write-combining ----
+    /* ---- 3b) 帧缓冲的 WC 放在 boot_exit 里做 ----
      *
-     * **这一条一直存在，但从来没自动跑过。** 它原来只是 shell 里一条 FBWC
-     * 命令，而没人会在开机的第一时间想起去敲它 —— 于是整台机器都在用
-     * **未缓存的帧缓冲**，每次滚屏搬一整个屏（1280x800x4 = 4 MB，
-     * 2K 屏 14 MB），一个字一个字地走内存总线。用户的原话是"卡的要死"。
-     *
-     * 现在放在模块初始化之后、所有自检之前：PMM 已经能回答"这一页是普通
-     * 内存吗"（fb_set_wc 的安全检查要问它），而自检本身会打很多字，
-     * 正好也快起来。
-     *
-     * 返回 0 才是成功；-1..-7 是各种拒绝（不是 2 的幂、盖到普通内存、
-     * MTRR 槽用完了……）。失败不影响正确性，只是慢 —— 但要打出来，
-     * 否则"为什么这台机器特别慢"又变成猜。 */
-    {
-        int wc = fb_set_wc(1);
-        log_kv_u64("fb.wc", (UINT64)(wc == 0 ? 1 : 0));
-        con_puts("\r\n  -- Framebuffer --\r\n");
-        con_puts("  write-combining : ");
-        if (wc == 0) con_puts("ON  (scroll is fast now)\r\n");
-        else {
-            con_puts("** refused, code ");
-            con_u64((UINT64)(-wc));
-            con_puts(" ** -- scrolling will be slow; FBWC shows why\r\n");
-        }
-    }
+     * 这里不做：此时控制台还是 UEFI 后端，gFb 尚未初始化，fb_bench() 会
+     * 返回 0（量不出东西，还会让人误以为「帧缓冲快到测不出来」）。
+     * 真正该设、也该量的地方是 fb 后端接管之后 —— 即 boot_exit。 */
 
     /* ---- 4) subsystem self-tests ---- */
     con_puts("\r\n  [Subsystem self-test]\r\n");
@@ -314,8 +533,21 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     conf_parse(TND_EFIDOS_SYS, 1);   /* system config: deployed at install time, loaded first */
     conf_parse(TND_CONFIG_SYS, 0);   /* user config */
 
-    /* ---- 5.5) driver load results (DEVICE= already ran during config parsing) ---- */
-    drv_report();
+    /* ---- 5.6) 阶段 A 的驱动：只有 EFI 驱动，由固件加载并运行 ----
+     *
+     * TNX 驱动**不在这里跑**：它们要等到退出步骤，先认领、再在阶段 B 运转。
+     * 文档原话：此阶段只认 efi 驱动。 */
+    drv_start_efi();
+
+    /* ---- 5.4) 分区 / 挂卷 / 盘符 —— 全部搬到 phase_b() ----
+     *
+     * 这一段原来就在这里，也就是**在 exitboot 之前**。按新架构它属于阶段 B：
+     * 它要启动驱动、要碰硬件，而阶段 A 的规则是「只读不跑」。
+     * 详见 phase_b() 上面那段说明。 */
+
+    /* ---- 5.5) driver load results ----
+     * 现在这里是空的：驱动还没启动（阶段 B 才启动），所以没什么可报的。
+     * 真正的报告在 phase_b() 末尾。 */
 
     /* ---- 5.6) TNX image window ---- */
     tnx_report();
@@ -323,7 +555,21 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     con_puts("\r\n");
     env_dump();
 
-    /* ---- 6) Shell (it runs autoexec.bat as its last step) ---- */
+    /* ---- 6) 阶段 A：跑 autoexec.bat ----
+     *
+     * **边界不由内核决定，由脚本决定。** autoexec.bat 最后一行写 EXITBOOT，
+     * 内核才退出固件世界；不写就停在阶段 A —— 那时只有固件的文件系统可用，
+     * 一个驱动都没启动。
+     *
+     * 为什么把决定权交给脚本：什么时候该离开固件世界，取决于这一版要用什么。
+     * 内核替它决定，就变成「想多读两个文件也读不了」。 */
+    shell_preboot();
+
+    /* ---- 7) 如果 autoexec 里退出过了，就把阶段 B 拉起来 ---- */
+    if (gBsGone) phase_b();
+    else log_puts("[log] still in stage A -- autoexec.bat did not call EXITBOOT\r\n");
+
+    /* ---- 8) shell：阶段 B 时跑 autotnxr.bat，然后给提示符 ---- */
     shell_start();
 
     con_puts("\r\n  kernel.efi exiting.\r\n");

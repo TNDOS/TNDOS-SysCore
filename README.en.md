@@ -224,7 +224,7 @@ All documents below are in Chinese.
 | [docs/TNX-DESIGN.md](docs/TNX-DESIGN.md) | TNX design trade-offs, v1 limits and anti-goals |
 | [docs/TODO.md](docs/TODO.md) | Known issues, TODOs, what comes next |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Version roadmap |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Commit and code conventions |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Commit and code conventions -- **read section 0, "AI contributions", before submitting** |
 | [CONTRIBUTORS.md](CONTRIBUTORS.md) | Contributors |
 | [TNDOS-目标清单.txt](TNDOS-目标清单.txt) | Feature list (implemented / not, item by item) |
 

@@ -22,3 +22,10 @@
 edk2-*/
 edk2*.zip
 TNDOS-*.zip
+
+# 本地垃圾（调试日志、虚拟机目录、外部模型的回复）
+/调试/
+/VirtualBox VMs/
+/FromGPT.txt
+/新发现问题.txt
+*.ppm

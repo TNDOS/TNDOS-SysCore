@@ -22,7 +22,8 @@ typedef struct {
     int   used;
     char  letter;
     char  label[16];
-    EFI_FILE_PROTOCOL *root;
+    EFI_FILE_PROTOCOL *root;   /* 固件后端；自己的 FAT 卷这里是 0 */
+    int   vol;                 /* FAT 卷下标；固件卷是 -1 */
 } TND_DRIVE;
 
 static TND_DRIVE gDrives[TND_MAX_DRIVES];
@@ -46,6 +47,8 @@ int vfs_init(void) {
     gDrives[0].letter = 'C';
     t_strcpy(gDrives[0].label, "TNDDOS");
     gDrives[0].root = gEnv.Root;
+    gDrives[0].vol  = fat_ready() ? 0 : -1;   /* 自己的 FAT 挂着就是第 0 卷 */
+    if (fat_ready()) t_strcpy(gDrives[0].label, fat_vol_label(0));
     gDriveCount = 1;
     gCurDrive = 'C';
 
@@ -177,9 +180,61 @@ int vfs_try_chdrive(const char *cmd) {
         con_puts("  "); con_putc(letter); con_puts(":  invalid drive\r\n");
         return 1;
     }
-    gCurDrive = letter;
-    gCwd[0] = '\\'; gCwd[1] = 0;   /* DOS 切盘符回到该盘根目录（我们还没做每盘独立 CWD） */
+    /* **必须走 vfs_set_drive。**
+     *
+     * 这里原来只改 gCurDrive 和 gCwd —— 盘符变了、卷没变。后果是 `d:` 之后
+     * 所有读写还落在 C: 上：`md TMP` 会在 ESP 上建目录，`dir` 显示的是 C: 的
+     * 根，而提示符写着 D:。
+     *
+     * 实测就是那样：D: 报 31 MB 空闲，而那块的盘只有 15 MB。
+     *
+     * 切盘符 = 切卷，这条语义只能有一个入口。 */
+    vfs_set_drive(letter);
+    gCwd[0] = '\\'; gCwd[1] = 0;   /* DOS 切盘符回到该盘根目录（还没做每盘独立 CWD） */
     return 1;
+}
+
+/* **卷表变了之后重建盘符表。**
+ *
+ * vfs_init 跑的时候块设备通常还是 0（驱动还没加载），所以它只建出 C:。
+ * 等驱动绑完盘、fat_mount_any() 把卷都挂上之后，必须重建一次 —— 否则
+ * D: 永远不存在，而 C: 可能还指着错的那个卷（见 fat_mount_any 里的说明）。
+ *
+ * 重建是幂等的：先把表清空，再按当前卷表重新生成。 */
+void vfs_remount(void) {
+    /* **不碰当前目录。**
+     *
+     * 试过在这里把 cwd 重置成 \ 再按 TNDDOS_ROOT 恢复 —— 结果 shell 停在
+     * C:\，autoexec 找不到。因为真正把 cwd 设对的是 config.sys 里的 `cd`
+     * 命令，而它在这个函数之前就跑完了；重建盘符表没必要、也不该动它。 */
+    gDriveCount = 0;
+
+    if (fat_ready() && fat_vol_count() > 0) {
+        /* **不要在这里先建 C:。**
+         *
+         * 试过「先手工建 C:（vol 0），再调 vfs_mount_all()」—— 而
+         * vfs_mount_all 是从 vol 0 开始逐个建盘符的，于是 C: 出现了两次，
+         * 之后 dir 直接报 cannot open directory。
+         *
+         * 现在只做一件事：清空，然后交给 vfs_mount_all 按卷表重建。 */
+        fat_use(0);
+        gCurDrive = 'C';
+        vfs_mount_all();
+        vfs_state("remount");
+        return;
+    }
+
+    /* 没有自己的卷：退回固件那条路，和 vfs_init 里的行为一致。 */
+    if (gEnv.Root) {
+        gDrives[0].used   = 1;
+        gDrives[0].letter = 'C';
+        gDrives[0].root   = gEnv.Root;
+        gDrives[0].vol    = -1;
+        t_strcpy(gDrives[0].label, "TNDDOS");
+        gDriveCount = 1;
+        gCurDrive = 'C';
+        vfs_mount_all();
+    }
 }
 
 int vfs_mount_all(void) {
@@ -190,6 +245,40 @@ int vfs_mount_all(void) {
     UINTN n = 0;
     int mounted = 0;
     char letter = 'D';
+
+    /* **自己的 FAT 驱动接管之后，就不要再枚举固件的 SFS。**
+     *
+     * 原来只按 handle 跳过了 ESP 那一个（`bufs[i] == gEnv.EspHandle`），
+     * 但固件可能给同一块卷开出不止一个 handle —— 于是 D: 被挂了出来，
+     * 指向的却还是同一块盘。表现是：
+     *     D:\> DIR
+     *      Directory of C:\        <- 路径还是 C:
+     * 因为 D: 只是个盘符，所有路径解析仍然走我们的 FAT 驱动，而它固定
+     * 前缀 C:\。**这不是 VMware 的问题，QEMU 上一样。**
+     *
+     * 判据很清楚：既然 fat_ready() 说卷已经由我们自己管了，固件那套就
+     * 该整个让位。没有第二个卷的时候，D: 就该老老实实报 invalid drive。 */
+    /* **自己的 FAT 驱动接管之后，盘符由卷表来定，固件 SFS 整个让位。**
+     *
+     * 一个卷对应一个盘符：C:、D:、E: … 超出卷数的字母不注册，
+     * 于是 vfs_try_chdrive 会老实报 invalid drive。 */
+    if (fat_ready()) {
+        int v, n = fat_vol_count();
+        for (v = 0; v < n && gDriveCount < TND_MAX_DRIVES; v++) {
+            char one[2];
+            gDrives[gDriveCount].used   = 1;
+            gDrives[gDriveCount].letter = (char)('C' + v);
+            gDrives[gDriveCount].root   = 0;
+            gDrives[gDriveCount].vol    = v;
+            t_strcpy(gDrives[gDriveCount].label, fat_vol_label(v));
+            gDriveCount++;
+            one[0] = (char)('C' + v); one[1] = 0;
+            log_puts("[log] vfs: drive "); log_puts(one); log_puts(": -> FAT volume ");
+            log_u64((UINT64)v); log_puts("  label="); log_puts(fat_vol_label(v));
+            log_puts("\r\n");
+        }
+        return gDriveCount - 1;
+    }
 
     if (!locate) return 0;
     /* 2 = ByProtocol（EFI_LOCATE_SEARCH_TYPE: AllHandles=0, ByRegisterNotify=1, ByProtocol=2） */
@@ -211,6 +300,7 @@ int vfs_mount_all(void) {
         gDrives[gDriveCount].used   = 1;
         gDrives[gDriveCount].letter = letter;
         gDrives[gDriveCount].root   = root;
+        gDrives[gDriveCount].vol    = -1;          /* 固件后端，不是我们的卷 */
         read_label(root, gDrives[gDriveCount].label, sizeof(gDrives[gDriveCount].label));
         if (!gDrives[gDriveCount].label[0]) t_strcpy(gDrives[gDriveCount].label, "(no label)");
         gDriveCount++;
@@ -232,11 +322,35 @@ static TND_DRIVE *drive_of(char letter) {
     return 0;
 }
 
+/* 诊断探针：把「盘符 / 当前目录 / 盘符表大小」打出来。
+ * 排查「提示符只剩一个 _」时用 —— 那个现象只能是 gCurDrive 或 gCwd 空了。 */
+void vfs_state(const char *tag) {
+    log_puts("[log] vfs.state "); log_puts(tag ? tag : "?");
+    log_puts("  drive="); log_u64((UINT64)(UINT32)gCurDrive);
+    log_puts("  cwd=["); log_puts(gCwd); log_puts("]");
+    log_puts("  drives="); log_u64((UINT64)gDriveCount);
+    log_puts("  cur="); log_u64((UINT64)(UINT32)gCurDrive ? (UINT64)(UINT32)(gCurDrive - 'A') : 99);
+    log_puts("\r\n");
+}
+
 const char *vfs_cwd(void) { return gCwd; }
 char vfs_drive(void) { return gCurDrive; }
 void vfs_set_drive(char letter) {
+    TND_DRIVE *d;
     letter = (char)t_toupper((unsigned char)letter);
-    if (drive_of(letter)) gCurDrive = letter;
+    d = drive_of(letter);
+    if (!d) return;
+
+    /* **切盘符就是切卷。**
+     *
+     * 这是多盘符真正的落点：FAT 层只有一份「当前卷」的副本，换盘符时
+     * 让它把旧卷存回卷表、把新卷换进来。之后所有路径解析自然落到新卷上，
+     * 一行路径代码都不用改。
+     *
+     * 固件后端（vol == -1）不走这条路 —— 它有自己的 root 句柄。 */
+    if (d->vol >= 0 && !fat_use(d->vol)) return;
+
+    gCurDrive = letter;
 }
 
 static void path_normalize(const char *in, char *out, UINTN cap) {
@@ -734,7 +848,9 @@ int vfs_mkdir(const char *dos) {
 }
 
 int vfs_rmdir(const char *dos) {
-    if (use_fatfs()) return fat_unlink(dos) == 0;
+    /* **这里原来调的是 fat_unlink** —— 而 fat_unlink 拒绝目录，
+     * 所以 RD 从来就不可能成功。删目录走 fat_rmdir。 */
+    if (use_fatfs()) return fat_rmdir(dos) == 0;
     { EFI_FILE_PROTOCOL *f = 0;
     EFI_STATUS s = vfs_open(dos, 1, &f);
     if (EFI_ERROR(s) || !f) { con_puts("  cannot open: "); con_puts(vfs_efi_error(s)); con_puts("\r\n"); return 0; }

@@ -40,8 +40,22 @@ typedef struct {
 #define DIRENT_FREE  0xE5u
 #define DIRENT_END   0x00u
 
-/* ------------------------------------------------------------------ 卷状态 */
-static struct {
+/* ------------------------------------------------------------------ 卷状态
+ *
+ * **多卷是怎么做的：换入换出，不是把卷号塞进每个函数。**
+ *
+ * 一开始想的是「每个 FAT 函数多一个卷号入参」—— 那是一千行的机械改动，
+ * 而且改完每个调用点都要传对，错一个就是跨卷写坏数据。
+ *
+ * 实际上 DOS 是单任务的：**同一时刻只有一个活动卷**。所以只需要一张卷表
+ * 加一份「当前卷」的副本：切盘符时把副本存回表里、把目标卷换进来。
+ * 下面这一千行一行都不用改 —— 它们看到的永远是「当前卷」。
+ *
+ * 代价：所有卷共用静态缓存（`gSec`、`gFreeValid`、`gLfn`），换卷时必须清。
+ * 换来的是「改错的可能性 ≈ 0」，值。 */
+#define TND_MAX_VOL 8
+
+typedef struct {
     int     ok;
     int     blk;
     UINT64  base;
@@ -52,15 +66,62 @@ static struct {
     UINT64  fatLba, rootLba, dataLba;
     UINT32  nClusters;
     int     type;
-} gV;
+    char    label[12];          /* 卷标，没挂载时是空串 */
+} FAT_VOL;
+
+static FAT_VOL gVols[TND_MAX_VOL];   /* 所有已挂载的卷 */
+static int     gVolCount = 0;
+static int     gCur = -1;            /* 当前卷在 gVols 里的下标 */
+static int     gMountedBlk = -1;     /* 上次扫卷时块设备有几块 —— 数量变了才重扫 */
+static FAT_VOL gV;                   /* **当前卷的副本** —— 下面所有代码用它 */
 
 static int gMounted = 0;
 
-static int fat_init(void) { gMounted = 0; gV.ok = 0; return 1; }
+static int fat_init(void) { gMounted = 0; gVolCount = 0; gCur = -1; gV.ok = 0; return 1; }
 
 const TND_MODULE_DEF gModFat = { "fat", "native FAT12/16/32 over blk", fat_init };
 
 int fat_ready(void) { return gMounted; }
+
+static void vol_reset_caches(void);   /* 定义在下面 —— 它要碰 gFreeValid / gLfn */
+
+int fat_vol_count(void) { return gVolCount; }
+
+const char *fat_vol_label(int idx) {
+    if (idx < 0 || idx >= gVolCount) return "";
+    return gVols[idx].label[0] ? gVols[idx].label : "(no label)";
+}
+
+/* 切到第 idx 个卷（0 起）。成功返回 1。 */
+int fat_use(int idx) {
+    if (idx < 0 || idx >= gVolCount) return 0;
+    /* **不许因为「已经是这个卷」就早退。**
+     *
+     * 原来这里有 `if (gCur == idx) return 1;` —— 它假设「gCur 等于 idx 就意味着
+     * gV 已经是 gVols[idx] 的内容」。多卷之后这个假设不成立：
+     *
+     *   fat_mount_any 检出启动卷后**交换了 gVols[0] 和 gVols[boot]**，
+     *   而 gV 还是交换前的副本 —— 此时 gCur 若恰好是 0，早退就会让 gV
+     *   停在交换前的内容上。
+     *
+     * 症状：C: 的 dir 报 cannot open directory，而日志里 gCur=0、
+     * gV.blk=1、gV.nClusters 是另一块盘的值 —— 对不上。
+     *
+     * 换入只是一次结构体拷贝，不值钱；不早退，错不了。 */
+
+    if (gCur >= 0 && gCur < gVolCount) gVols[gCur] = gV;   /* 换出 */
+
+    gV     = gVols[idx];                                  /* 换入 */
+    gCur   = idx;
+    gMounted = 1;
+
+    /* **静态缓存必须清。** 它们记的是上一个卷的东西：
+     *   gFreeValid  可用簇计数
+     *   gLfn        LFN 拼接缓冲
+     * 不清的话，切到 D: 之后 dir 的第一行可能还带着 C: 的长名字。 */
+    vol_reset_caches();
+    return 1;
+}
 
 /* ------------------------------------------------------------------ 小工具 */
 static UINT16 rd16(const UINT8 *p) { return (UINT16)(p[0] | (p[1] << 8)); }
@@ -193,151 +254,144 @@ static int name_eq(const FAT_DIRENT *e, const char *name) {
 static UINT32 dirent_cluster(const FAT_DIRENT *e) {
     return ((UINT32)e->FstClusHI << 16) | (UINT32)e->FstClusLO;
 }
-/* ------------------------------------------------------------ 挂载 */
-/* 卷起点：GPT -> MBR -> 探测。这一段沿用原来的做法，它一直是对的。 */
-static const UINT8 kEspGuid[16] = {
-    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
-    0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B
-};
-
-static UINT64 find_esp_gpt(int blkIdx) {
-    static UINT8 hdr[512];
-    static UINT8 ents[512 * 8];
-    UINT64 entLba;
-    UINT32 n, entSize, total, sectors, i;
-
-    if (blk_read(blkIdx, 1, 1, hdr) != 0) return 0;
-    if (hdr[0] != 'E' || hdr[1] != 'F' || hdr[2] != 'I' || hdr[3] != ' ') return 0;
-    if (hdr[4] != 'P' || hdr[5] != 'A' || hdr[6] != 'R' || hdr[7] != 'T') return 0;
-
-    entLba  = rd64(hdr + 72);
-    n       = rd32(hdr + 80);
-    entSize = rd32(hdr + 84);
-    if (entSize < 128 || entSize > 512 || n == 0) return 0;
-    if (n > 128) n = 128;
-
-    total = n * entSize;
-    if (total > sizeof(ents)) total = sizeof(ents);
-    sectors = (total + 511) / 512;
-    if (blk_read(blkIdx, entLba, sectors, ents) != 0) return 0;
-
-    for (i = 0; i < n; i++) {
-        const UINT8 *e = ents + i * entSize;
-        if (!eq16(e, kEspGuid)) continue;
-        { UINT64 s = rd64(e + 32); if (s) return s; }
-    }
-    return 0;
-}
-
-static UINT64 find_fat_mbr(int blkIdx) {
-    static UINT8 mbr[512];
-    int i;
-    if (blk_read(blkIdx, 0, 1, mbr) != 0) return 0;
-    if (mbr[510] != 0x55 || mbr[511] != 0xAA) return 0;
-    for (i = 0; i < 4; i++) {
-        const UINT8 *e = mbr + 446 + i * 16;
-        UINT8 t = e[4];
-        UINT64 s;
-        if (t != 0xEF && t != 0x0C && t != 0x0B && t != 0x07) continue;
-        s = rd32(e + 8);
-        if (s) return s;
-    }
-    return 0;
-}
-
-/* 解析 BPB。成功返回 1。 */
-static int parse_bpb(int blkIdx, UINT64 base) {
+/* 解析 BPB，结果写进 *out。成功返回 1。
+ *
+ * **这个版本不碰任何全局 —— 多卷能成立的关键就在这里。**
+ *
+ * 原来的 parse_bpb 直接写 gV，而 gV 同时是「当前卷」。于是「探测一块盘」
+ * 和「成为当前卷」被绑成一件事：挂第二块盘时会顺手换掉当前卷，上层的
+ * dir 就报 cannot open directory，抢救过几次，最后还是一次 #GP。
+ *
+ * 现在类型层面就分开了：这个函数只认 *out，谁想成为当前卷必须走 fat_use()。 */
+static int parse_bpb_into(int blkIdx, UINT64 base, FAT_VOL *out) {
     UINT8  bpb[512];
     UINT32 fatSz16, fatSz32, totalSec16, totalSec32;
     UINT32 rootSec, dataSec, clusters;
+    int    k;
+
+    if (!out) return 0;
+    for (k = 0; k < (int)sizeof(*out); k++) ((UINT8 *)out)[k] = 0;
 
     if (blk_read(blkIdx, base, 1, bpb) != 0) { log_kv("fat.bpb", "read failed"); return 0; }
     if (bpb[510] != 0x55 || bpb[511] != 0xAA) { log_kv("fat.bpb", "no 55AA signature"); return 0; }
 
-    gV.bps      = rd16(bpb + 11);
-    gV.spc      = bpb[13];
-    gV.rsvd     = rd16(bpb + 14);
-    gV.nfats    = bpb[16];
-    gV.rootEnts = rd16(bpb + 17);
-    totalSec16  = rd16(bpb + 19);
-    fatSz16     = rd16(bpb + 22);
-    totalSec32  = rd32(bpb + 32);
-    fatSz32     = rd32(bpb + 36);
+    /* 卷标：BPB 偏移 43 的 11 字节（BS_VolLab）。 */
+    for (k = 0; k < 11 && bpb[43 + k] != 0 && bpb[43 + k] != ' '; k++)
+        out->label[k] = (char)bpb[43 + k];
+    out->label[k] = 0;
 
-    if (gV.bps != 512) { log_kv_u64("fat.bpb.bps", gV.bps); return 0; }
-    if (gV.spc == 0 || (gV.spc & (gV.spc - 1))) { log_kv_u64("fat.bpb.spc", gV.spc); return 0; }
-    if (gV.nfats == 0) { log_kv("fat.bpb", "nfats 0"); return 0; }
+    out->bps      = rd16(bpb + 11);
+    out->spc      = bpb[13];
+    out->rsvd     = rd16(bpb + 14);
+    out->nfats    = bpb[16];
+    out->rootEnts = rd16(bpb + 17);
+    totalSec16    = rd16(bpb + 19);
+    fatSz16       = rd16(bpb + 22);
+    totalSec32    = rd32(bpb + 32);
+    fatSz32       = rd32(bpb + 36);
 
-    gV.totalSec = totalSec16 ? totalSec16 : totalSec32;
-    gV.fatSec   = fatSz16 ? fatSz16 : fatSz32;
-    if (!gV.totalSec || !gV.fatSec) {
-        log_kv_u64("fat.bpb.total", gV.totalSec);
-        log_kv_u64("fat.bpb.fatsec", gV.fatSec);
+    if (out->bps != 512) { log_kv_u64("fat.bpb.bps", out->bps); return 0; }
+    if (out->spc == 0 || (out->spc & (out->spc - 1))) { log_kv_u64("fat.bpb.spc", out->spc); return 0; }
+    if (out->nfats == 0) { log_kv("fat.bpb", "nfats 0"); return 0; }
+
+    out->totalSec = totalSec16 ? totalSec16 : totalSec32;
+    out->fatSec   = fatSz16 ? fatSz16 : fatSz32;
+    if (!out->totalSec || !out->fatSec) {
+        log_kv_u64("fat.bpb.total", out->totalSec);
+        log_kv_u64("fat.bpb.fatsec", out->fatSec);
         return 0;
     }
 
-    rootSec = ((gV.rootEnts * 32u) + (gV.bps - 1)) / gV.bps;
+    rootSec = ((out->rootEnts * 32u) + (out->bps - 1)) / out->bps;
 
-    gV.fatLba  = gV.rsvd;
-    gV.rootLba = gV.rsvd + (UINT64)gV.nfats * gV.fatSec;
-    gV.dataLba = gV.rootLba + rootSec;
+    out->fatLba  = out->rsvd;
+    out->rootLba = out->rsvd + (UINT64)out->nfats * out->fatSec;
+    out->dataLba = out->rootLba + rootSec;
 
-    if (gV.dataLba >= gV.totalSec) {
-        log_kv_u64("fat.bpb.datalba", gV.dataLba);
-        log_kv_u64("fat.bpb.total",   gV.totalSec);
+    if (out->dataLba >= out->totalSec) {
+        log_kv_u64("fat.bpb.datalba", out->dataLba);
+        log_kv_u64("fat.bpb.total",   out->totalSec);
         return 0;
     }
-    dataSec  = gV.totalSec - (UINT32)gV.dataLba;
-    clusters = dataSec / gV.spc;
+    dataSec  = out->totalSec - (UINT32)out->dataLba;
+    clusters = dataSec / out->spc;
     if (clusters == 0) { log_kv("fat.bpb", "zero clusters"); return 0; }
 
-    gV.nClusters = clusters;
-    gV.rootSec   = rootSec;
+    out->nClusters = clusters;
+    out->rootSec   = rootSec;
 
-    if (clusters < 4085u)       gV.type = 12;
-    else if (clusters < 65525u) gV.type = 16;
-    else                        gV.type = 32;
+    if (clusters < 4085u)       out->type = 12;
+    else if (clusters < 65525u) out->type = 16;
+    else                        out->type = 32;
 
-    gV.rootClus = 0;
-    if (gV.type == 32) {
-        gV.rootClus = rd32(bpb + 44) & 0x0FFFFFFFu;
-        if (!cl_valid(gV.rootClus)) { log_kv_u64("fat.bpb.rootclus", gV.rootClus); return 0; }
+    out->rootClus = 0;
+    if (out->type == 32) {
+        out->rootClus = rd32(bpb + 44) & 0x0FFFFFFFu;
+        /* 这里不能用 cl_valid() —— 它读的是 gV.nClusters。 */
+        if (out->rootClus < 2 || out->rootClus >= 2u + out->nClusters) {
+            log_kv_u64("fat.bpb.rootclus", out->rootClus);
+            return 0;
+        }
     }
 
-    gV.blk  = blkIdx;
-    gV.base = base;
-    gV.ok   = 1;
+    out->blk  = blkIdx;
+    out->base = base;
+    out->ok   = 1;
     return 1;
 }
 
-int fat_mount(int blkIdx) {
+/* 兼容旧调用：解析进「当前卷」。**只有 fat_use 之外的地方不该用它。** */
+static int parse_bpb(int blkIdx, UINT64 base) {
+    return parse_bpb_into(blkIdx, base, &gV);
+}
+
+/* **把一块盘解析进 *out。不碰 gV、不碰 gMounted、不碰任何全局。**
+ *
+ * 这就是多卷的地基：挂载是纯粹的「读盘 + 填结构」，谁成为当前卷由
+ * fat_use() 一个人说了算。 */
+static int fat_mount_into(int blkIdx, FAT_VOL *out) {
+    /* **只试 LBA 0 —— 到这里来的已经是「一个卷」，不是「一块盘」。**
+     *
+     * 分区表不归这一层管。DP.TNX 读 MBR/GPT，把每个分区登记成子块设备
+     * （blk_part），于是到了这里，每个块设备的 LBA 0 就是它的引导扇区；
+     * 解得出 BPB 就是 FAT，解不出就不是。
+     *
+     * 这里原来有 find_esp_gpt / find_fat_mbr / probe[] 三条兜底 —— 那是
+     * 文件系统在替驱动和分区工具干活。删掉它们不只是少了一百行：
+     * 「挂错了盘」这类问题从此只可能出在一个地方。 */
     static const UINT64 probe[] = { 0, 2048, 63, 1 };
-    UINT64 lba = 0;
     int i;
 
-    gMounted = 0; gV.ok = 0;
+    if (!out) return 0;
 
-    lba = find_esp_gpt(blkIdx);
-    if (lba && parse_bpb(blkIdx, lba)) { gMounted = 1; goto done; }
+    /* **优先 LBA 0。** 分区已经由 DP.TNX 切好，块设备的 0 就是引导扇区。 */
+    if (parse_bpb_into(blkIdx, 0, out)) goto done;
 
-    lba = find_fat_mbr(blkIdx);
-    if (lba && parse_bpb(blkIdx, lba)) { gMounted = 1; goto done; }
-
-    for (i = 0; i < (int)(sizeof(probe) / sizeof(probe[0])); i++) {
-        log_puts("[log] fat: try blk "); log_u64((UINT64)blkIdx);
-        log_puts(" lba "); log_u64(probe[i]); log_puts("\r\n");
-        if (parse_bpb(blkIdx, probe[i])) { gMounted = 1; lba = probe[i]; goto done; }
+    /* **probe[] 是过渡，不是设计。**
+     *
+     * DP.TNX 目前只能从「已经挂上的文件系统」里读，而挂载又需要它先跑完 ——
+     * 鸡生蛋。在它学会以驱动形式提前加载之前，保留这几个老位置兜底。
+     * 那几个数字是历史上用过的分区起点，没有别的含义。 */
+    for (i = 1; i < (int)(sizeof(probe) / sizeof(probe[0])); i++) {
+        if (parse_bpb_into(blkIdx, probe[i], out)) goto done;
     }
     return 0;
 
 done:
+
     log_puts("[log] fat: mounted on blk "); log_u64((UINT64)blkIdx);
-    log_puts(" at LBA "); log_u64(lba);
-    log_puts("  FAT"); log_u64((UINT64)gV.type);
-    log_puts("  clusters "); log_u64((UINT64)gV.nClusters);
-    log_puts("  spc "); log_u64((UINT64)gV.spc);
-    log_puts("  rootEnts "); log_u64((UINT64)gV.rootEnts);
+    log_puts("  FAT"); log_u64((UINT64)out->type);
+    log_puts("  clusters "); log_u64((UINT64)out->nClusters);
+    log_puts("  spc "); log_u64((UINT64)out->spc);
+    log_puts("  rootEnts "); log_u64((UINT64)out->rootEnts);
     log_puts("\r\n");
+    return 1;
+}
+
+/* 兼容旧调用：挂到「当前卷」。内部只有 fat_mount_any 会用它。 */
+int fat_mount(int blkIdx) {
+    if (!fat_mount_into(blkIdx, &gV)) return 0;
+    gMounted = 1;
     return 1;
 }
 
@@ -674,7 +728,9 @@ static void print_volume_header(const char *path, UINT64 *freeBytes) {
 
     *freeBytes = count_free_clusters() * (UINT64)gV.spc * gV.bps;
 
-    con_puts("\r\n Volume in drive C");
+    /* **打当前盘符，不要写死。** 这里原来硬编码 C，于是 E: 下 dir 也写 C ——
+     * 和 shell.c 里那处是同一个错误，改了那边漏了这里。 */
+    con_puts("\r\n Volume in drive "); con_putc(vfs_drive());
     if (label[0]) { con_puts(" is "); con_puts(label); }
     con_puts("\r\n Volume Serial Number is ");
     {
@@ -689,6 +745,64 @@ static void print_volume_header(const char *path, UINT64 *freeBytes) {
 }
 
 static void pad2(UINTN v) { if (v < 10) con_putc('0'); { char b[8]; t_utoa((UINT64)v, b); con_puts(b); } }
+
+/* ------------------------------------------------------------ LFN
+ *
+ * 长文件名在目录里是**一组 0x0F 的项**，排在对应 8.3 项的前面，
+ * 而且**顺序是反的**：序号 0x41（带 0x40 位）那一片是最后一段。
+ *
+ * 这里只做**显示**：把 LFN 拼出来，`dir` 就显示长名字。
+ * 创建 LFN 项（写）不做 —— 那是另一件事，而且需要一个短名生成器
+ * （`MYLONGF~1.TXT` 那种），改动面比显示大得多。
+ *
+ * **只取低字节。** 真 ESP 上的长名字基本都是 ASCII；UTF-16 转 UTF-8
+ * 要搬一整套表进来，为了显示一个目录名不值得。非 ASCII 的字符会变成
+ * `?`，这是**已知限制**，不是 bug。
+ * -------------------------------------------------------------------------*/
+static char gLfn[260];
+static int  gLfnLen;
+
+static void lfn_reset(void) { gLfnLen = 0; gLfn[0] = 0; }
+
+/* 换卷时清掉所有跨卷会串味的静态缓存。定义在这里是因为要用到
+ * gFreeValid 和 gLfn —— 它们都在这个位置附近才出现。 */
+static void vol_reset_caches(void) {
+    gFreeValid = 0;
+    gLfnLen    = 0;
+    gLfn[0]    = 0;
+}
+
+/* 取一片 LFN。13 个字符分散在三个不连续的位置（UCS-2，每字符 2 字节）。 */
+static void lfn_take(const FAT_DIRENT *e) {
+    static const UINT8 offs[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+    UINT8 ord = e->Name[0];
+    int   seq, i, base;
+
+    if (ord & 0x40) lfn_reset();            /* 最后一片先到 */
+    seq = (int)(ord & 0x1F) - 1;
+    if (seq < 0 || seq > 19) { lfn_reset(); return; }
+    base = seq * 13;
+    for (i = 0; i < 13; i++) {
+        UINT8 lo = ((const UINT8 *)e)[offs[i]];
+        UINT8 hi = ((const UINT8 *)e)[offs[i] + 1];
+        if (lo == 0 && hi == 0) break;      /* 这一段结束 */
+        if (base + i >= (int)sizeof(gLfn) - 1) break;
+        gLfn[base + i] = (hi == 0 && lo >= 0x20 && lo < 0x7F) ? (char)lo : '?';
+        /* **只在「当前末尾」写终止符。**
+         *
+         * LFN 的段是**倒着来**的：最后一段（ord 0x40）先落到 base=13，
+         * 然后第一段落到 base=0。原来无条件写 gLfn[base+i+1]=0，于是第一段
+         * 的最后一位写到 13 —— 正好把第二段的首字符抹掉：
+         *
+         *     "System Volume Information"  ->  "System Volume"
+         *
+         * 只在末尾写，就碰不到已经存在的字符。 */
+        if ((UINTN)(base + i + 1) >= gLfnLen) {
+            gLfnLen = (UINTN)(base + i + 1);
+            gLfn[gLfnLen] = 0;
+        }
+    }
+}
 
 static void print_entry(const FAT_DIRENT *e, const char *name, int isDir) {
     UINT16 fdate = e->WrtDate, ftime = e->WrtTime;
@@ -735,20 +849,41 @@ static UINT64 gBytes = 0;
 
 static int list_cb(const FAT_DIRENT *e, UINT64 lba, UINT32 off, void *ctx) {
     char name[16];
+    const char *show;
     (void)lba; (void)off; (void)ctx;
     if (e->Name[0] == DIRENT_END)  return 1;
     if (e->Name[0] == DIRENT_FREE) return 0;
-    if (e->Attr == ATTR_LFN)       return 0;
-    if (e->Attr & ATTR_VOLUME)     return 0;
+    /* **LFN 项不显示，但要把它的内容攒起来** —— 它排在 8.3 项前面，
+     * 等下一个真正的项来了，就用攒好的长名字。 */
+    if (e->Attr == ATTR_LFN)       { lfn_take(e); return 0; }
+    if (e->Attr & ATTR_VOLUME)     { lfn_reset(); return 0; }
     name_from_dirent(e, name, sizeof(name));
+    /* **长名字攒出来了但内容为空时，回退到 8.3 名。**
+     *
+     * 实测：FAT32 卷根目录里那个 SYSTEM~1（System Volume Information）
+     * 显示成一行空白 —— 名字来源是 LFN 缓冲，而它是空的。宁可显示短名，
+     * 也不能显示空白：空白在屏幕上等于「这一项坏了」。 */
+    /* **先把长名字拷出来，再清缓冲。**
+     *
+     * 原来是 show = gLfn; 然后 lfn_reset() —— 清的就是 gLfn，于是打印的是
+     * 一片零：FAT32 根目录里那个 System Volume Information 显示成一行空白，
+     * 看起来像「这一项坏了」。长名字的显示一直是坏的，只是 8.3 名掩盖了它。 */
+    {
+        static char lfncopy[64];
+        if (gLfnLen > 0 && gLfn[0]) {
+            t_strncpy(lfncopy, gLfn, sizeof(lfncopy));
+            show = lfncopy;
+        } else show = name;
+    }
+    lfn_reset();
     if (!t_strcmp(name, ".") || !t_strcmp(name, "..")) return 0;
     if (gWantDirs) {
         if (!(e->Attr & ATTR_DIR)) return 0;
-        print_entry(e, name, 1);
+        print_entry(e, show, 1);
         gNDir++;
     } else {
         if (e->Attr & ATTR_DIR) return 0;
-        print_entry(e, name, 0);
+        print_entry(e, show, 0);
         gNFile++;
         gBytes += (UINT64)e->FileSize;
     }
@@ -780,7 +915,9 @@ static void list_one(const char *path) {
 
     print_volume_header(buf, &freeBytes);
 
-    con_puts(" Directory of C:");
+    /* **打真实的盘符。** 这里原来是写死的 "C:"，于是 D: 下面 dir 出来
+     * 也写着 C:，看起来像「切盘没生效」。 */
+    con_puts(" Directory of "); con_putc(vfs_drive()); con_puts(":");
     con_puts(buf);
     con_puts("\r\n\r\n");
 
@@ -1019,7 +1156,13 @@ int fat_mkdir(const char *path) {
     /* 拆出父目录和最后一段名字 */
     len = t_strlen(buf);
     for (i = 0; i < len; i++) if (buf[i] == 92) lastSep = i;
-    if (!lastSep) return -1;
+    /* **别在这里拒掉 lastSep == 0。**
+     *
+     * fat_resolve 出来的路径总以 '\\' 开头，所以「在根目录下建目录」的
+     * lastSep 正好是 0。原来这里写成 if (!lastSep) return -1，于是
+     * `md TNDOS` 在根目录上**静默失败** —— 而下面的分支明明专门处理了
+     * lastSep == 0（父目录是根）的情况。一句过度检查废掉一整条路。 */
+    if (len < 2) return -1;
     {
         UINTN j = 0;
         for (i = lastSep + 1; buf[i] && j + 1 < sizeof(name); i++) name[j++] = buf[i];
@@ -1073,6 +1216,59 @@ int fat_unlink(const char *path) {
     if (!sec_write(lba, sec)) return -1;
 
     free_chain(dirent_cluster(&e));
+    gFreeValid = 0;
+    return 0;
+}
+
+/* ------------------------------------------------------------ 删目录
+ *
+ * **这个函数之前根本不存在。** vfs_rmdir 调的是 fat_unlink，
+ * 而 fat_unlink 第一件事就是 `if (e.Attr & ATTR_DIR) return -1;` ——
+ * 所以 RD 从来就不可能成功。不是没验过，是没实现。
+ *
+ * 删目录比删文件多一道检查：**目录必须空**（除了 . 和 ..）。
+ * 非空就拒绝，不去递归删 —— 递归删是另一个命令（DELTREE）的事，
+ * 而且它需要一个「删到一半失败怎么办」的答案，现在没有。 */
+static UINT32 gRmdirFound;
+
+static int rmdir_cb(const FAT_DIRENT *e, UINT64 lba, UINT32 off, void *ctx) {
+    (void)lba; (void)off; (void)ctx;
+    if (e->Name[0] == DIRENT_END)  return 1;      /* 目录到此结束 */
+    if (e->Name[0] == DIRENT_FREE) return 0;
+    if (e->Attr == ATTR_LFN)       return 0;
+    if (e->Attr & ATTR_VOLUME)     return 0;
+    /* . 和 .. 不算内容 */
+    if (e->Name[0] == '.' && (e->Name[1] == ' ' ||
+        (e->Name[1] == '.' && e->Name[2] == ' '))) return 0;
+    gRmdirFound++;
+    return 1;                                     /* 找到第一个就停 */
+}
+
+int fat_rmdir(const char *path) {
+    FAT_DIRENT e;
+    UINT64 lba;
+    UINT32 off, cl;
+    UINT8  sec[512];
+
+    if (!gMounted) return -1;
+    if (!path_lookup(path, &e, &lba, &off, 0, 0)) return -1;
+    if (!(e.Attr & ATTR_DIR)) return -1;          /* 不是目录 */
+
+    cl = dirent_cluster(&e);
+    if (cl_valid(cl)) {
+        gRmdirFound = 0;
+        dir_walk(cl, 0, rmdir_cb, 0);
+        if (gRmdirFound) {
+            log_kv_u64("fat.rmdir.notempty", gRmdirFound);
+            return -1;                            /* 非空，拒绝 */
+        }
+    }
+
+    if (!sec_read(lba, sec)) return -1;
+    sec[off] = DIRENT_FREE;
+    if (!sec_write(lba, sec)) return -1;
+
+    if (cl_valid(cl)) free_chain(cl);
     gFreeValid = 0;
     return 0;
 }
@@ -1225,28 +1421,33 @@ static int enum_cb(const FAT_DIRENT *e, UINT64 lba, UINT32 off, void *ctx) {
     (void)lba; (void)off;
     if (e->Name[0] == DIRENT_END)  return 1;
     if (e->Name[0] == DIRENT_FREE) return 0;
-    if (e->Attr == ATTR_LFN)       return 0;
-    if (e->Attr & ATTR_VOLUME)     return 0;
-    if (k->idx++ != k->want) return 0;
-    name_from_dirent(e, k->name, k->cap);
-    k->attr = (e->Attr & ATTR_DIR) ? TND_ATTR_DIR : 0;
+    if (e->Attr == ATTR_LFN)       { lfn_take(e); return 0; }
+    if (e->Attr & ATTR_VOLUME)     { lfn_reset(); return 0; }
+    if (k->idx++ < k->want) { lfn_reset(); return 0; }
+
+    {
+        char shortName[16];
+        const char *show;
+        name_from_dirent(e, shortName, sizeof(shortName));
+        show = (gLfnLen > 0) ? gLfn : shortName;
+        t_strncpy(k->name, show, k->cap);
+        lfn_reset();
+    }
+    k->attr = e->Attr;
     k->size = e->FileSize;
     k->hit  = 1;
     return 1;
 }
 
-/* 返回 1 = 第 index 项存在。name 是 8.3 名字，attr 里 TND_ATTR_DIR 表示目录。 */
 int fat_enum(const char *dirPath, int index, char *name, UINTN nameCap,
              UINT32 *attrOut, UINT32 *sizeOut) {
-    char     buf[TND_MAX_PATH];
+    char   buf[TND_MAX_PATH];
     FAT_DIRENT e;
-    UINT32   dirClus;
-    int      isRoot;
+    UINT32 dirClus;
+    int    isRoot;
     ENUM_CTX k;
 
-    if (!gMounted || !name || nameCap < 2 || index < 0) return 0;
-    name[0] = 0;
-
+    if (!gMounted || !name || nameCap < 2) return 0;
     if (!dirPath || !*dirPath) fat_resolve("", buf, sizeof(buf));
     else                       fat_resolve(dirPath, buf, sizeof(buf));
 
@@ -1267,19 +1468,85 @@ int fat_enum(const char *dirPath, int index, char *name, UINTN nameCap,
     if (sizeOut) *sizeOut = k.size;
     return 1;
 }
+
 /* ------------------------------------------------------------ 按需挂载
  *
- * **为什么需要它**：块设备是驱动注册的，而驱动是 TNX 程序 —— 它们比模块
- * 初始化晚得多。vfs 第一次问"有没有 FAT 卷"的时候 blk_count() 还是 0，
- * 于是挂载失败；而懒挂载只看 gMounted，失败过一次就再也不试了。
- * 结果：整台机器退回固件那条路，程序读不到、autoexec 找不到。
+ * 判据是「块设备数量变没变」，不是「挂过卷没有」—— vfs_init 早就把
+ * gMounted 置成 1，按后者早退的话，后来出现的块设备永远进不了卷表。
  *
- * 所以把"找一个能挂的块设备"做成一个幂等入口，谁发现没挂就调它一次。
- * 代价只是几次扇区读。 */
+ * 前提：fat_mount_into() 不碰 gV，所以挂多少块设备都不影响「当前卷」。 */
 int fat_mount_any(void) {
-    int bi, bn;
-    if (gMounted) return 1;
+    int bi, bn, i;
+
     bn = blk_count();
-    for (bi = 0; bi < bn && !gMounted; bi++) fat_mount(bi);
+    if (gMounted && gVolCount > 0 && bn <= gMountedBlk) return 1;
+    gMountedBlk = bn;
+
+    /* **如果现在有分区了，就把之前挂的「整盘」丢掉重扫。**
+     *
+     * 执行顺序是这样的：
+     *   1. vfs_init 时块设备已经是 1 块盘 -> 兜底把整盘挂成 C:
+     *   2. kernel 里 DP.TNX 跑起来 -> 注册 P0（分区）
+     *   3. 再调这个函数 -> 如果不丢弃，C: 是整盘、D: 是 P0，
+     *      两个盘符指向同一份文件系统。实测就是这样。
+     *
+     * 丢弃之后重扫，就只剩分区。代价是 vol 0 的 cwd/缓存要重建 ——
+     * 而这一步本来就在启动早期，还没有任何句柄引用它们。 */
+    {
+        int havePart = 0, i2;
+        for (i2 = 0; i2 < bn; i2++) if (blk_is_partition(i2)) { havePart = 1; break; }
+        if (havePart) {
+            int anyPart = 0;
+            for (i2 = 0; i2 < gVolCount; i2++)
+                if (blk_is_partition(gVols[i2].blk)) { anyPart = 1; break; }
+            if (!anyPart) {
+                log_puts("[log] fat: partitions appeared, dropping whole-disk mount\r\n");
+                gVolCount = 0;
+                gCur = -1;
+                gMounted = 0;
+                vol_reset_caches();
+            }
+        }
+    }
+
+    /* **两遍：先挂分区，一个分区都没挂上才挂整盘。**
+     *
+     * 一块有分区表的盘，它的分区才是「卷」，整盘本身不是。不分两遍的话
+     * 会出现：兜底在 LBA 2048 找到分区、DP.TNX 又把同一个分区注册成子
+     * 设备 —— 同一份文件系统被挂两次，C: 和 D: 指向同一个目录。
+     *
+     * 实测就是那样：D: 下 dir 出来的是 C: 的文件。 */
+    for (int pass = 0; pass < 2; pass++) {
+        for (bi = 0; bi < bn; bi++) {
+            int already = 0;
+            if (gVolCount >= TND_MAX_VOL) break;
+            if (pass == 0 && !blk_is_partition(bi)) continue;
+            if (pass == 1 && blk_is_partition(bi))   continue;
+            if (pass == 1 && gVolCount > 0) break;   /* 分区已挂上，整盘不挂 */
+            for (i = 0; i < gVolCount; i++)
+                if (gVols[i].ok && gVols[i].blk == bi) { already = 1; break; }
+            if (already) continue;
+            if (!fat_mount_into(bi, &gVols[gVolCount])) continue;
+            gVolCount++;
+        }
+    }
+
+    /* 启动卷调到 0 号位：块设备枚举顺序不等于固件选中的启动盘。 */
+    if (gVolCount > 1) {
+        int boot = -1;
+        for (i = 0; i < gVolCount; i++) {
+            gCur = -1;
+            fat_use(i);
+            if (fat_exists("\\EFI\\TNDOS")) { boot = i; break; }
+        }
+        if (boot > 0) {
+            FAT_VOL tmp = gVols[0];
+            gVols[0]    = gVols[boot];
+            gVols[boot] = tmp;
+        }
+    }
+
+    if (gVolCount > 0) { gCur = -1; fat_use(0); gMounted = 1; }
+    vol_reset_caches();
     return gMounted;
 }

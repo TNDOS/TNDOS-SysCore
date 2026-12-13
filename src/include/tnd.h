@@ -65,6 +65,17 @@
 #define TND_EFIDOS_SYS "\\EFI\\TNDOS\\efidos.sys"   /* 系统配置，先加载 */
 #define TND_CONFIG_SYS "\\EFI\\TNDOS\\config.sys"   /* 用户配置 */
 #define TND_AUTOEXEC   "\\EFI\\TNDOS\\autoexec.bat"
+/* 阶段能力位在 tnd_api.h 里（对外契约），这里不重复定义。 */
+
+int      handoff_init(void);                                  /* 阶段 A：划出交接区 */
+int      handoff_put(const char *tag, const void *src, UINT32 len);
+int      handoff_get(const char *tag, void *dst, UINT32 cap);
+void     handoff_sweep(const char *when);                     /* 边界处记账 */
+UINT32   tnd_caps(void);
+const void *tnd_fw_table(void);          /* 阶段 A 才非 0 */
+void       *tnd_fw_image_handle(void);   /* 阶段 A 才非 0 */
+
+#define TND_AUTOTNX  "\\EFI\\TNDOS\\autotnxr.bat"   /* stage B startup script */
 
 #define TND_MAX_LINE   256
 #define TND_MAX_ENV    64
@@ -121,6 +132,8 @@ UINT32   pci_read32(UINT8 bus, UINT8 dev, UINT8 fn, UINT8 off);
 /* 把一个 PCI 设备从固件的驱动手里摘下来（DisconnectController）。
  * 返回被摘掉的驱动个数；0 = 没找到那个设备，<0 = 内核这边出错。 */
 int      pci_disown(int bus, int dev, int fun);
+void pci_own_defer(int bus, int dev, int fun);   /* 先登记，等驱动阶段结束再摘 */
+void pci_flush_deferred(void);                   /* 统一执行上面的登记 */
 int      pci_device_count(void);
 const TND_DEVICE *pci_device(int i);
 void     pci_report(void);
@@ -130,12 +143,16 @@ void module_report(void);
 
 /* ============================ 驱动加载（DEVICE=） ======================== */
 #define TND_MAX_DRIVERS 16
-#define TND_MAX_BLK     4       /* 最多几个块设备 */
+#define TND_MAX_BLK     64      /* 最多几个块设备（磁盘 + 分区；一个盘通常切 1-4 个） */
 
 /* ------------------------------------------------------- 块设备层（blk 模块）
  * 驱动通过 API 的 blk_register 把读扇区交进来，文件系统从这里取。 */
 int                blk_register(const TND_BLOCK *b);   /* API 那边转发到这里 */
+int                blk_register_storage(const TND_STORAGE *st);   /* 存储后端接口 -> 块设备 */
 int                blk_count(void);
+int                blk_cur_ctx(void);   /* 正在为第几个块设备服务（0 起） */
+int                blk_add_partition(int parent, UINT64 lba, UINT64 sectors, const char *name);
+int                blk_is_partition(int idx);   /* 1 = 这是分区，不是整盘 */
 const TND_BLOCK   *blk_at(int i);
 int                blk_read(int idx, UINT64 lba, UINT32 count, void *buf);
 int                blk_write(int idx, UINT64 lba, UINT32 count, const void *buf);
@@ -152,10 +169,14 @@ int  fat_exists(const char *path);
 int  fat_read_alloc(const char *path, void **out, UINTN *outLen);
 void fat_resolve(const char *in, char *out, UINTN cap);   /* DOS 路径 -> FatFs 路径 */
 int  fat_unlink(const char *path);
+int  fat_rmdir(const char *path);    /* 目录必须空,否则拒绝 */
 int  fat_rename(const char *from, const char *to);
 int  fat_copy(const char *from, const char *to);
 int  fat_ready(void);
-int  fat_mount_any(void);   /* 幂等：没挂就找一个块设备挂上 */
+int  fat_mount_any(void);   /* 幂等：把所有块设备都挂上 */
+int  fat_vol_count(void);   /* 已挂载的卷数 */
+int  fat_use(int idx);      /* 切换当前卷（换入换出），成功返回 1 */
+const char *fat_vol_label(int idx);   /* BPB 里的卷标，没有则 "(no label)" */
 int  fat_stat(const char *path, UINT32 *sizeOut, UINT32 *attrOut);
 
 /* 目录枚举：取 dirPath 里的第 index 项（8.3 名字）。
@@ -165,6 +186,11 @@ int  fat_enum(const char *dirPath, int index, char *name, UINTN nameCap,
               UINT32 *attrOut, UINT32 *sizeOut);
 int  drv_init(void);
 EFI_STATUS drv_load(const char *path);
+EFI_STATUS drv_stage(const char *path);      /* 只读进内存，不运行 */
+EFI_STATUS drv_stage_class(const char *path, UINT32 cls8);  /* 没有对应 PCI class 就跳过 */
+EFI_STATUS drv_start_all(void);             /* 阶段 B：把读好的按顺序启动 */
+void       drv_start_efi(void);             /* 阶段 A：只跑 EFI 驱动（固件跑） */
+void       drv_claim_all(void);             /* 退出步骤：TNX 驱动只认领，不运转 */
 
 /* ---- 驱动模型（v2.5）：驱动是 TNX 程序，调 drv_register 登记自己后常驻。
  * 返回 0 成功；负数是具体原因，**名字重复也失败，不静默覆盖**。 */
@@ -186,6 +212,11 @@ int  drv_ok_count(void);
 /* ============================ TNX 加载器 ================================= */
 int  tnx_init(void);
 EFI_STATUS tnx_load(const char *path, int *outCode, int verbose);
+EFI_STATUS tnx_image(const char *name, void *file, UINTN fsize, int *outCode, int verbose);
+EFI_STATUS tnx_resume(int *outCode);   /* 阶段 B：在同一个窗口里再进一次入口 */
+EFI_STATUS tnx_resume_at(UINT64 base, UINT64 entry, int *outCode);
+UINT64     tnx_last_base(void);
+UINT64     tnx_last_entry(void);
 EFI_STATUS tnx_run(const char *path, int argc, char **argv, int *outCode);
 
 /* ============================ 程序运行环境（API v2） ==================== */
@@ -403,7 +434,9 @@ int  vfs_rename(const char *a, const char *b);
 int  vfs_copy(const char *a, const char *b);
 int  vfs_chdir(const char *dos);
 void vfs_report(void);
-int  vfs_mount_all(void);   /* 枚举 SimpleFileSystem，把其余卷挂成 D: E: ... */
+int  vfs_mount_all(void);
+void vfs_remount(void);
+void vfs_state(const char *tag);   /* 诊断：打出盘符 / cwd / 盘符表大小 */   /* 卷表变了之后重建盘符表（幂等） */   /* 枚举 SimpleFileSystem，把其余卷挂成 D: E: ... */
 int  vfs_try_chdrive(const char *cmd);   /* 处理 "D:" 这种裸盘符切换 */
 const char *vfs_efi_error(EFI_STATUS s);
 
@@ -430,7 +463,10 @@ int    pmm_window_ok(UINT64 base);      /* 那个 TNX 窗口真的从固件手�
  * **默认不开**：MTRR 设错会把普通内存变成 WC，那是数据损坏。
  * 所以调用前要过一道道检查，而且掉电即复位。 */
 int    fb_set_wc(int on);
-UINT64 fb_bench(void);                  /* 量一次帧缓冲顺序写（TSC 增量），只看前后对比 */
+UINT64 fb_bench(void);
+void   con_fb_sync(void);                    /* 把累积的脏屏一次画出来 */
+void   con_fb_defer(int on);
+void   con_fb_stats(UINTN *scrolls, UINTN *presents);                 /* 批处理期间推迟重画 */                  /* 量一次帧缓冲顺序写（TSC 增量），只看前后对比 */
 int    fb_info(UINT64 *phys, UINT64 *size);   /* 帧缓冲物理基址 / 字节数；0 = 没有 */
 UINT64 pmm_alloc_page(void);
 UINT64 pmm_alloc_pages(UINTN count);
@@ -462,6 +498,7 @@ int    paging_init(void);
 void   paging_walk(UINT64 va, PAGING_WALK *out);
 int    paging_build(void);
 int    paging_install(void);
+int    paging_map_wc(UINT64 phys, UINT64 len);   /* 把一段物理区映射成 WC（PAT） */
 int    paging_active(void);
 UINT64 paging_map_end(void);
 UINT64 paging_own_cr3(void);
@@ -496,6 +533,9 @@ void env_dump(void);
 
 /* ============================ Shell ====================================== */
 int  shell_start(void);
+int  shell_preboot(void);   /* stage A: runs autoexec.bat only */
+void phase_b(void);         /* 阶段 B：驱动 / 块设备 / 分区 / 挂卷 / 盘符 */
+void fb_wc_report(void);    /* 在提示符处重打一次帧缓冲 WC 结论 */
 void shell_exec_line(char *line);
 void shell_exec_batch(const char *label, const char *text, UINTN len);
 

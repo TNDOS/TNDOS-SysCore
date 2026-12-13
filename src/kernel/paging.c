@@ -17,7 +17,8 @@
  * ==========================================================================*/
 #include "tnd.h"
 
-static UINT64 gPml4  = 0;      /* 我们自己的 PML4 物理地址（paging_build 之后有效） */
+static UINT64 gPml4  = 0;
+static UINT64 gOldCr3 = 0;      /* 我们自己的 PML4 物理地址（paging_build 之后有效） */
 static UINT64 gMapEnd = 0;     /* 覆盖到的最高物理地址（2 MiB 对齐） */
 static UINT64 gPtPages = 0;
 static int    gBuilt = 0;
@@ -150,10 +151,84 @@ int paging_build(void) {
  *   2  装完要能回滚（把固件 CR3 存下来，出错就换回去）
  *
  * 在那之前，walk 已经够用了 —— 它走的是当前的 CR3，而且只读。 */
+/* **深拷贝整棵页表树，然后把 CR3 指过去。**
+ *
+ * 原样保留所有既有映射：属性、页大小、NX 全部继承 —— 不会因为「帧缓冲被改成 WB」黑屏。
+ * 但每一级表都换成我们自己的页：ExitBootServices 之后，固件页表所在的页在内存图里
+ * 是 EfiBootServicesData，**随时会被我们自己复用**。继续拿它们当页表是一颗定时炸弹。 */
+static UINT64 gDeepPages;
+#define PAGING_MAX_COPY 4096
+
+static int deep_copy(UINT64 *dst, const UINT64 *src, int level) {
+    int i;
+    for (i = 0; i < 512; i++) {
+        UINT64 e = src[i];
+        dst[i] = e;
+        if (!(e & 1)) continue;
+        if (level <= 1) continue;
+        if (e & 0x80) continue;
+        if (gDeepPages >= PAGING_MAX_COPY) return 0;
+        {
+            UINT64 *child = pt_page();
+            if (!child) return 0;
+            gDeepPages++;
+            if (!deep_copy(child, (const UINT64 *)(UINTN)(e & 0x000FFFFFFFFFF000ULL), level - 1))
+                return 0;
+            dst[i] = (e & ~(UINT64)0x000FFFFFFFFFF000ULL) | (UINT64)(UINTN)child;
+        }
+    }
+    return 1;
+}
+
 int paging_install(void) {
-    if (!gBuilt) return 0;
-    log_kv("paging", "install is deliberately disabled, see the comment");
-    return 0;
+    UINT64 cr3, cr4;
+    UINT64 *mine;
+    const UINT64 *src;
+    int levels = 4;
+
+    if (gActive) return 1;
+
+    __asm__ __volatile__("movq %%cr4, %0" : "=r"(cr4));
+    if (cr4 & (1ULL << 12)) levels = 5;
+
+    __asm__ __volatile__("movq %%cr3, %0" : "=r"(cr3));
+    cr3 &= ~(UINT64)0xFFF;
+    src = (const UINT64 *)(UINTN)cr3;
+
+    mine = pt_page();
+    if (!mine) { log_kv("paging", "install: no page for the top level"); return 0; }
+
+    gDeepPages = 0;
+    if (!deep_copy(mine, src, levels)) {
+        log_puts("[log] paging: deep copy FAILED after "); log_u64(gDeepPages);
+        log_puts(" pages -- staying on the firmware tables\r\n");
+        return 0;
+    }
+
+    gOldCr3 = cr3;
+    gPml4   = (UINT64)(UINTN)mine;
+    gActive = 1;
+
+    log_puts("[log] paging: deep-copied the tree -- "); log_u64(gDeepPages);
+    log_puts(" pages, levels="); log_u64((UINT64)levels);
+    log_puts("  CR3 "); log_hex(cr3); log_puts(" -> "); log_hex(gPml4); log_puts("\r\n");
+
+    __asm__ __volatile__("movq %0, %%cr3" :: "r"(gPml4) : "memory");
+
+    {
+        PAGING_WALK wa, wb;
+        paging_walk((UINT64)(UINTN)gEnv.ST, &wa);
+        paging_walk(TNX_PROG_BASE, &wb);
+        if (!wa.Present || !wb.Present) {
+            log_puts("[log] paging: takeover FAILED -- rolling back\r\n");
+            __asm__ __volatile__("movq %0, %%cr3" :: "r"(gOldCr3) : "memory");
+            gActive = 0;
+            gPml4   = 0;
+            return 0;
+        }
+    }
+    log_kv("paging", "install: running on our own page tables");
+    return 1;
 }
 
 int paging_active(void) { return gActive; }
@@ -194,6 +269,212 @@ int paging_selftest(void) {
 }
 
 int paging_init(void) {
-    gPml4 = 0; gMapEnd = 0; gPtPages = 0; gBuilt = 0; gActive = 0;
+    gPml4 = 0; gMapEnd = 0; gPtPages = 0; gBuilt = 0; gActive = 0; gOldCr3 = 0;
+    if (!paging_install()) {
+        log_kv("paging", "init: takeover failed -- still on the firmware CR3");
+        return 0;
+    }
+    return paging_selftest();
+}
+
+/* ============================================================================
+ * **帧缓冲的 WC：先观测，再决定，再核对。**
+ *
+ * 固件怎么映射帧缓冲因机器而异：可能全是 4 KiB 页，也可能用 2 MiB / 1 GiB 大页。
+ * 启动时先分类，然后：
+ *   4K    直接给 PTE 设 PAT —— 不新建表、不搬属性，零风险
+ *   大页   存下原表项，拆开，**逐页核对 Phys**；有一个不对就整段回滚
+ *
+ * 回滚与核对是这次加的重点：之前没有，错映射一路跑到 page fault。
+ * ==========================================================================*/
+#define PAT_MSR 0x00000277u
+
+static UINT64 pat_rdmsr(void) {
+    UINT32 lo, hi;
+    __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(PAT_MSR));
+    return ((UINT64)hi << 32) | (UINT64)lo;
+}
+static void pat_wrmsr(UINT64 v) {
+    __asm__ __volatile__("wrmsr" :: "c"(PAT_MSR), "a"((UINT32)v), "d"((UINT32)(v >> 32)));
+}
+
+typedef struct { UINT64 *slot; UINT64 val; } WC_UNDO;
+#define WC_MAX_UNDO 512
+static WC_UNDO gUndo[WC_MAX_UNDO];
+int gNoPat = 0;   /* 实验开关：1 = 只拆页，不设 PAT */
+static int     gUndoN;
+
+static void wc_undo_push(UINT64 *slot) {
+    if (gUndoN < WC_MAX_UNDO) { gUndo[gUndoN].slot = slot; gUndo[gUndoN].val = *slot; gUndoN++; }
+}
+static void wc_undo_apply(void) {
+    while (gUndoN > 0) { gUndoN--; *gUndo[gUndoN].slot = gUndo[gUndoN].val; }
+}
+
+/* 1 GiB 项拆成 512 个 2 MiB 项。PAT 从 bit12 留在 bit12（大页之间位置相同）。 */
+static int split_1g(UINT64 *pdpt, int idx) {
+    UINT64 e = pdpt[idx];
+    UINT64 *pd;
+    int i;
+    if (!(e & 1) || !(e & 0x80)) return 1;
+    pd = pt_page();
+    if (!pd) return 0;
+    for (i = 0; i < 512; i++) {
+        UINT64 base = e & 0x000FFFFFC0000000ULL;
+        UINT64 attr = e & 0xF9u;                  /* P,RW,US,PWT,PCD,G */
+        UINT64 pat  = (e >> 12) & 1ull;
+        pd[i] = (base + (UINT64)i * 0x200000ULL) | attr | 0x80ULL | (pat << 12);
+    }
+    pdpt[idx] = (UINT64)(UINTN)pd | (e & 0xFFFu & ~(UINT64)0x80ULL);
+    return 1;
+}
+
+/* 2 MiB 项拆成 512 个 4 KiB 项。**PAT 从 bit12 搬到 bit7。** */
+static int split_2m(UINT64 *pd, int idx) {
+    UINT64 e = pd[idx];
+    UINT64 *pt;
+    int i;
+    if (!(e & 1) || !(e & 0x80)) return 1;
+    pt = pt_page();
+    if (!pt) return 0;
+    for (i = 0; i < 512; i++) {
+        UINT64 base = e & 0x000FFFFFFFE00000ULL;
+        UINT64 attr = e & 0xF9u;                  /* P,RW,US,PWT,PCD,G；不含 bit7 */
+        UINT64 pat  = (e >> 12) & 1ull;
+        pt[i] = (base + (UINT64)i * 0x1000ULL) | attr | (pat << 7);
+    }
+    pd[idx] = (UINT64)(UINTN)pt | (e & 0xFFFu & ~(UINT64)0x80ULL);
+    return 1;
+}
+
+/* 把这个区间的 4 KiB 页表项标成 WC（PAT 第 4 项）。失败时整段回滚。 */
+static int map_4k_wc(UINT64 phys, UINT64 len) {
+    UINT64 pa, end = phys + len;
+    UINT64 *pml4, *pdpt, *pd, *pt;
+
+    if (!gActive || !gPml4) return 0;
+    pml4 = (UINT64 *)(UINTN)gPml4;
+    gUndoN = 0;
+
+    for (pa = phys & ~(UINT64)0xFFF; pa < end; pa += 0x1000ULL) {
+        int i4 = (int)((pa >> 39) & 0x1FF);
+        int i3 = (int)((pa >> 30) & 0x1FF);
+        int i2 = (int)((pa >> 21) & 0x1FF);
+        int i1 = (int)((pa >> 12) & 0x1FF);
+
+        if (!(pml4[i4] & 1)) { wc_undo_apply(); return 0; }
+        pdpt = (UINT64 *)(UINTN)(pml4[i4] & 0x000FFFFFFFFFF000ULL);
+        if (!(pdpt[i3] & 1)) { wc_undo_apply(); return 0; }
+        if (pdpt[i3] & 0x80) { wc_undo_push(&pdpt[i3]); if (!split_1g(pdpt, i3)) { wc_undo_apply(); return 0; } }
+        pd = (UINT64 *)(UINTN)(pdpt[i3] & 0x000FFFFFFFFFF000ULL);
+        if (!(pd[i2] & 1)) { wc_undo_apply(); return 0; }
+        if (pd[i2] & 0x80) { wc_undo_push(&pd[i2]); if (!split_2m(pd, i2)) { wc_undo_apply(); return 0; } }
+        pt = (UINT64 *)(UINTN)(pd[i2] & 0x000FFFFFFFFFF000ULL);
+        if (!(pt[i1] & 1)) { wc_undo_apply(); return 0; }
+        if (!gNoPat) pt[i1] = (pt[i1] & ~(UINT64)0x98ULL) | 0x80ULL;   /* 实验 1：gNoPat 时不设 */
+    }
+
+    /* **拆完必须核对**：恒等映射下，每一页的 Phys 必须等于虚拟地址。 */
+    for (pa = phys & ~(UINT64)0xFFF; pa < end; pa += 0x1000ULL) {
+        PAGING_WALK w;
+        paging_walk(pa, &w);
+        if (!w.Present || (w.Phys & ~(UINT64)0xFFF) != (pa & ~(UINT64)0xFFF)) {
+            log_puts("[log] paging: WC verify FAILED at "); log_hex(pa);
+            log_puts(" -- rolling back\r\n");
+            wc_undo_apply();
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* CPUID.01H:EDX[16] = PAT 支持。**不支持时读 0x277 也是 #GP**。 */
+static int pat_supported(void) {
+    UINT32 a, b, c, d;
+    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
+    (void)a; (void)b; (void)c;
+    return (d >> 16) & 1;
+}
+
+int paging_map_wc(UINT64 phys, UINT64 len) {
+    UINT64 pat, pa, end;
+    int kind, n4 = 0, n2 = 0, n1 = 0, nomap = 0;
+
+    if (!len || !gActive) return 0;
+    if (!pat_supported()) { log_kv("paging", "WC: CPU has no PAT"); return 0; }
+    end = phys + len;
+
+    {   /* 分类：这段区间是怎么映射的 */
+        UINT64 *s1, *s2, *s3;
+        for (pa = phys & ~(UINT64)0xFFF; pa < end; pa += 0x1000ULL) {
+            kind = 0;
+            {
+                UINT64 *pml4 = (UINT64 *)(UINTN)gPml4, *pdpt, *pd, *pt;
+                int i4 = (int)((pa >> 39) & 0x1FF), i3 = (int)((pa >> 30) & 0x1FF);
+                int i2 = (int)((pa >> 21) & 0x1FF), i1 = (int)((pa >> 12) & 0x1FF);
+                if ((pml4[i4] & 1)) {
+                    pdpt = (UINT64 *)(UINTN)(pml4[i4] & 0x000FFFFFFFFFF000ULL);
+                    if (pdpt[i3] & 1) {
+                        if (pdpt[i3] & 0x80) kind = 3;
+                        else {
+                            pd = (UINT64 *)(UINTN)(pdpt[i3] & 0x000FFFFFFFFFF000ULL);
+                            if (pd[i2] & 1) {
+                                if (pd[i2] & 0x80) kind = 2;
+                                else {
+                                    pt = (UINT64 *)(UINTN)(pd[i2] & 0x000FFFFFFFFFF000ULL);
+                                    if (pt[i1] & 1) kind = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            s1 = 0; s2 = 0; s3 = 0; (void)s1; (void)s2; (void)s3;
+            if (kind == 1) n4++; else if (kind == 2) n2++; else if (kind == 3) n1++; else nomap++;
+        }
+    }
+    log_puts("[log] paging: framebuffer pages -- 4K="); log_u64((UINT64)n4);
+    log_puts(" 2M="); log_u64((UINT64)n2);
+    log_puts(" 1G="); log_u64((UINT64)n1);
+    log_puts(" unmapped="); log_u64((UINT64)nomap); log_puts("\r\n");
+
+    if (nomap) {
+        log_puts("[log] paging: WC skipped -- part of the range is not mapped\r\n");
+        return 0;
+    }
+
+    /* **大页先不拆。**
+     *
+     * 拆分 + 核对都写好了，而且在 QEMU 里「核对通过、写仍然 page fault」。
+     * 那说明问题不在搬运属性（核对会抓出来），而在「拆完之后 CPU/TCG 对
+     * 这张表的处理」—— 这条路只能在真机上验，而真机要等。
+     *
+     * 所以：**只有本来就是 4 KiB 页时才设 PAT**；大页就放弃，让 MTRR 那条
+     * 路兜底，屏幕上说清原因。零风险，且不少机器的 GOP 帧缓冲本来就是 4K 页。 */
+    if ((n2 || n1) && !gNoPat) {
+        log_puts("[log] paging: WC skipped -- firmware maps the framebuffer with big pages\r\n");
+        return 0;
+    }
+
+    if (gNoPat) goto skip_msr;
+    pat  = pat_rdmsr();
+    pat &= ~(0xFFull << 32);      /* 第 4 项 */
+    pat |= (1ull << 32);          /* WC */
+    pat_wrmsr(pat);
+    { UINT64 back = pat_rdmsr();
+      log_kv_u64("pat.before", pat_rdmsr());
+      log_kv_u64("pat.after", back);
+      log_kv_u64("pat.entry4", (back >> 32) & 0xFFull);
+    }
+skip_msr:
+
+    if (!map_4k_wc(phys, len)) {
+        log_puts("[log] paging: WC NOT applied (rolled back)\r\n");
+        return 0;
+    }
+
+    log_puts("[log] paging: framebuffer mapped WC via PAT");
+    if (n2 || n1) log_puts(" (big pages were split)");
+    log_puts("\r\n");
     return 1;
 }

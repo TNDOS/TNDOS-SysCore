@@ -11,6 +11,19 @@ REM Sample entries, edit as needed
 ; 两个都去轮询，症状是「敲一串只有最后一个键到」（实测敲 keys 只到 s）。
 ; PS2.TNX 是 TNX 形式、能活过 ExitBootServices，KBD.EFI 不能 —— 留它没意义。
 ; DEVICE=KBD.EFI
+; ---------------------------------------------------------------------------
+; TNX drivers -- OURS. Loaded at the exit step, claimed while the firmware is
+; still alive (tnx_devices), then run after ExitBootServices (tnx_main).
+;
+; EFI drivers do not belong here: the firmware loads and runs those itself,
+; and they are listed in efidos.sys.
+; ---------------------------------------------------------------------------
+DEVICE=SAY.TNX
+DEVICE=PS2.TNX
+DEVICE=NVME.TNX  CLASS=01:08
+DEVICE=AHCI.TNX  CLASS=01:06
+DEVICE=\EFI\TNDOS\DP.TNX
+
 FILES=40
 SET TMP=C:\TMP
 SET TNDOS_USER=1

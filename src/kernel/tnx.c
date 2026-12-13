@@ -416,9 +416,57 @@ EFI_STATUS tnx_run(const char *path, int argc, char **argv, int *outCode) {
     return tnx_load(path, outCode, 0);
 }
 
-EFI_STATUS tnx_load(const char *path, int *outCode, int verbose) {
-    void *file = 0;
-    UINTN fsize = 0;
+/* ============================================================================
+ * **从已经读进内存的映像启动。**
+ *
+ * 存在这个入口，是因为驱动必须在**任何一个驱动跑起来之前**全部读进内存：
+ * NVMe 驱动一复位控制器，固件挂着的那个卷就作废了，后面要打开的文件会得到
+ * EFI_MEDIA_CHANGED —— 实测 VMware 和 VirtualBox 都是同一个文件、同一句话。
+ *
+ * buffer 归本函数所有（成功失败都会 kfree），调用方不要再碰它。
+ * ==========================================================================*/
+static UINT64 gResumeBase = 0, gResumeEntry = 0;
+
+/* **阶段 B 再进一次入口。**
+ *
+ * 驱动映像在阶段 A 已经载入并调过一次入口（那次走 tnx_devices()）。
+ * 这里不再读文件、不再搬段：窗口没变，入口地址也没变，直接再进一次。
+ * SDK 的 tnx_entry 会看 caps() 判断当前阶段，于是这次走 tnx_main()。 */
+UINT64 tnx_last_base(void)  { return gResumeBase; }
+UINT64 tnx_last_entry(void) { return gResumeEntry; }
+
+/* **按记录指定的窗口再进一次。**
+ *
+ * 全局的 base/entry 只记得「最后一次载入的那个」—— 而驱动有四个，
+ * 认领完之后全局就只剩最后一个。用它来 resume，四个驱动会全部跑成
+ * 最后那一个（实测：只有 AHCI 注册，NVMe 一块盘都不出现）。
+ * 所以调用方必须把「哪个窗口、哪个入口」一起传进来。 */
+EFI_STATUS tnx_resume_at(UINT64 base, UINT64 entry, int *outCode) {
+    void *stackTop;
+    int rc;
+    if (!base || !entry) return EFI_LOAD_ERROR;
+    stackTop = (void *)(UINTN)(base + TNX_WINDOW_SIZE - 64);
+    api_setup(gRunArgc, gRunArgv);
+    rc = tnx_call_on_stack(stackTop, (void *)(UINTN)entry, api_get_table());
+    api_teardown();
+    if (outCode) *outCode = rc;
+    return EFI_SUCCESS;
+}
+
+EFI_STATUS tnx_resume(int *outCode) {
+    void *stackTop;
+    int rc;
+
+    if (!gResumeEntry) return EFI_LOAD_ERROR;   /* 还没有任何映像被载入过 */
+    stackTop = (void *)(UINTN)(gResumeBase + TNX_WINDOW_SIZE - 64);
+    api_setup(gRunArgc, gRunArgv);
+    rc = tnx_call_on_stack(stackTop, (void *)(UINTN)gResumeEntry, api_get_table());
+    api_teardown();
+    if (outCode) *outCode = rc;
+    return EFI_SUCCESS;
+}
+
+EFI_STATUS tnx_image(const char *path, void *file, UINTN fsize, int *outCode, int verbose) {
     TNX_HEADER *h;
     TNX_SECTION *sec;
     const char *why = 0;
@@ -430,15 +478,25 @@ EFI_STATUS tnx_load(const char *path, int *outCode, int verbose) {
 
     if (verbose) { con_puts("\r\n  [TNX] "); con_puts(path); con_puts("\r\n"); }
 
-    s = read_whole(path, &file, &fsize);
-    if (EFI_ERROR(s) || !file) {
-        con_puts("  cannot read "); con_puts(path);
-        con_puts("  ("); con_puts(vfs_efi_error(s)); con_puts(")\r\n");
-        gFails++;
-        return s;
-    }
+    if (!file || fsize < sizeof(TNX_HEADER)) { kfree(file); gFails++; return EFI_LOAD_ERROR; }
 
     h = (TNX_HEADER *)file;
+
+    /* **阶段能力不符就拒绝，而不是让它跑起来再崩。**
+     *
+     * 需要固件文件系统的程序只能在阶段 A 跑：exitboot 之后固件的文件系统、
+     * 内存池、回调全部作废。让它跑，它会在某个完全无关的时刻崩 —— 那是最
+     * 难查的一类。这里直接说清楚，一句话就能让人知道该把它放进 autoexec。 */
+    if ((h->Flags & TNX_FLAG_NEEDS_FW_FS) && gBsGone) {
+        con_puts("        REJECTED: needs the firmware file system ");
+        con_puts("(stage A only) -- this is stage B, boot services are gone\r\n");
+        con_puts("        put it in autoexec.bat instead of autotnxr.bat\r\n");
+        log_puts("[log] tnx reject: needs fw fs but boot services are gone\r\n");
+        kfree(file);
+        gFails++;
+        return EFI_UNSUPPORTED;
+    }
+
     s = validate(h, fsize, &why);
     if (EFI_ERROR(s)) {
         con_puts("        REJECTED: "); con_puts(why); con_puts("\r\n");
@@ -609,6 +667,14 @@ EFI_STATUS tnx_load(const char *path, int *outCode, int verbose) {
         con_puts("\r\n");
     }
 
+    /* **记住这个窗口和入口。**
+     *
+     * 驱动是「一个映像进两次」：阶段 A 调 tnx_devices() 认领，阶段 B 调
+     * tnx_main() 运转。第二次不再重新读文件、也不再搬段 —— 映像还在窗口里，
+     * 直接再进一次入口就行。 */
+    gResumeBase = imageBase;
+    gResumeEntry = imageBase + entryRva;
+
     gLoads++; gLastSize = imageSize; gLastCode = rc;
     if (outCode) *outCode = rc;
     return EFI_SUCCESS;
@@ -617,6 +683,21 @@ reject:
     kfree(file);
     gFails++;
     return EFI_LOAD_ERROR;
+}
+
+/* 按路径加载：先读文件，再交给 tnx_image。 */
+EFI_STATUS tnx_load(const char *path, int *outCode, int verbose) {
+    void *file = 0;
+    UINTN fsize = 0;
+    EFI_STATUS s = read_whole(path, &file, &fsize);
+
+    if (EFI_ERROR(s) || !file) {
+        con_puts("  cannot read "); con_puts(path);
+        con_puts("  ("); con_puts(vfs_efi_error(s)); con_puts(")\r\n");
+        gFails++;
+        return s;
+    }
+    return tnx_image(path, file, fsize, outCode, verbose);
 }
 
 /* ---------------------------------------------------------------- 只看不跑 */

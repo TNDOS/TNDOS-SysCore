@@ -225,9 +225,54 @@ static int run_program(const char *cmd, const char *arg) {
                 av[1] = prog;
                 tnx_run(execom, 2, av, 0);
             } else {
-                con_puts("  "); con_puts(nm); con_puts(": a DOS/Windows executable.\r\n");
-                con_puts("  Long mode cannot run 16-bit code, and TNDDOS does not load PE images.\r\n");
-                con_puts("  (Put EXECOM.TNX next to it for a full diagnosis.)\r\n");
+                /* **没有 EXECOM 也要说清楚是哪种。**
+                 *
+                 * 原来这里是一句「两个可能一起说」的兜底：既说不能跑 16 位，
+                 * 又说不能加载 PE。于是 winnt（MZ）和 winnt32（PE）得到一模一样的
+                 * 两句，看起来像 shell 根本没看文件。
+                 *
+                 * 读文件头是几行的事，判据和 EXECOM 一样：MZ 之后跟到 e_lfanew，
+                 * 那里是 PE\0\0 就是 PE，否则是 16 位 DOS。 */
+                static char head[512];
+                UINTN got = 0;
+                int kind = 0;   /* 1 = PE, 2 = MZ, 3 = ELF */
+
+                /* **两条路都要试。**
+                 *
+                 * 退出启动服务之后 vfs_read_all 走不通（它用的是固件文件协议），
+                 * 而我们自己的 FAT 用 fat_read_text。哪个能用用哪个 —— 不判断
+                 * 当前是哪个后端，直接试，失败了换另一个。 */
+                int rd_ok = 0;
+                if (fat_ready() && fat_read_text(prog, head, sizeof(head), &got) == 0) rd_ok = 1;
+                if (!rd_ok && !EFI_ERROR(vfs_read_all(prog, head, sizeof(head), &got))) rd_ok = 1;
+
+                if (rd_ok && got >= 64) {
+                    const UINT8 *h = (const UINT8 *)head;
+                    if (h[0] == 'M' && h[1] == 'Z') {
+                        UINT32 lf = (UINT32)h[0x3C] | ((UINT32)h[0x3D] << 8) |
+                                    ((UINT32)h[0x3E] << 16) | ((UINT32)h[0x3F] << 24);
+                        if (lf + 4 <= got && h[lf] == 'P' && h[lf + 1] == 'E' &&
+                            h[lf + 2] == 0 && h[lf + 3] == 0) kind = 1;
+                        else kind = 2;
+                    } else if (h[0] == 0x7F && h[1] == 'E' && h[2] == 'L' && h[3] == 'F') {
+                        kind = 3;
+                    }
+                }
+
+                con_puts("  "); con_puts(nm); con_puts(": ");
+                if (kind == 1) {
+                    con_puts("a PE image (Windows / UEFI application).\r\n");
+                    con_puts("  TNDDOS does not load PE images -- its format is TNX.\r\n");
+                } else if (kind == 2) {
+                    con_puts("a 16-bit DOS program (MZ).\r\n");
+                    con_puts("  The CPU is in long mode; there is no 16-bit code segment.\r\n");
+                } else if (kind == 3) {
+                    con_puts("an ELF binary.\r\n");
+                    con_puts("  Wrong operating system, and not the ABI you get here.\r\n");
+                } else {
+                    con_puts("an executable this system cannot identify.\r\n");
+                }
+                con_puts("  (Run EXECOM.TNX on it for the full reasoning.)\r\n");
             }
         }
         return 1;
@@ -628,7 +673,23 @@ void shell_exec_line(char *line) {
          * 不可逆的操作重复执行必须显式说明「这次没执行」，
          * 否则用户会以为第二次也生效了。 */
         if (gBsGone) {
-            con_puts("\r\n  [EXITBOOT] already out of boot mode -- this command will not run again\r\n\r\n");
+            /* **不是错误，是已经发生过。**
+             *
+             * 从「阶段 A / 阶段 B」拆分之后，kernel 在 autoexec.bat 跑完就自动
+             * ExitBootServices 了 —— 人到提示符的时候早就在阶段 B。这里再敲
+             * EXITBOOT 只是想知道「现在到底在哪一边」，不该回一句像是出错的
+             * "will not run again"。 */
+            con_puts("\r\n  [EXITBOOT] already done -- this system is in stage B\r\n");
+            con_puts("             the kernel left the firmware world during boot,\r\n");
+             con_puts("             right after autoexec.bat finished. Nothing to do here.\r\n");
+            con_puts("  ---- what you have now ----\r\n");
+            con_puts("    console : "); con_puts(con_current()); con_puts(" backend, ours\r\n");
+            con_puts("    input   : "); con_puts(in_ready() ? in_current() : "(none)"); con_puts("\r\n");
+            con_puts("    timer   : "); con_puts(t_time_on() ? "TSC calibrated" : "spinning"); con_puts("\r\n");
+            con_puts("    memory  : PMM bitmap, our pages\r\n");
+            con_puts("    storage : "); con_u64((UINT64)blk_count()); con_puts(" block device(s)\r\n");
+            con_puts("    files   : "); con_puts(fat_ready() ? "our own FAT" : "none"); con_puts("\r\n");
+            con_puts("\r\n");
             return;
         }
         con_puts("\r\n  [EXITBOOT] ExitBootServices -- IRREVERSIBLE\r\n");
@@ -645,8 +706,20 @@ void shell_exec_line(char *line) {
         con_puts("    file system           (goes through the firmware SFS)\r\n");
         con_puts("    loading more drivers  (LoadImage)\r\n");
         con_puts("    pool allocation       (DIR / FIND / anything with AllocatePool)\r\n");
+        /* ---- 退出步骤：TNX 驱动只认领，不运转 ----
+         *
+         * 顺序是架构文档定的：先让驱动用固件把「自己那块设备」拿到手
+         * （BlockIO / 分区表 / 设备路径），存进交接区；然后才退出。
+         * 退出之后这些接口全部作废，所以这一步不能晚。 */
+        con_puts("\r\n  claiming TNX drivers ...\r\n");
+        drv_claim_all();
+
         con_puts("\r\n  calling it now...\r\n");
         if (boot_exit() == 0) {
+            /* **退出成功后立刻拉起阶段 B。**
+             *
+             * 顺序不能反：驱动一启动就复位控制器，那必须在固件世界彻底结束之后。
+             * DP、挂卷、盘符全都依赖驱动，所以整段都在这里做。 */
             con_puts("\r\n  ================================================\r\n");
             con_puts("   ** BOOT SERVICES ARE GONE **\r\n");
             con_puts("   the firmware no longer owns this machine.\r\n");
@@ -663,6 +736,9 @@ void shell_exec_line(char *line) {
              * 再看挂不挂得上 FAT（文件系统），最后才列目录。哪一层断了，
              * 上面那层就必然没输出 —— 一眼能看出断点在哪。
              * ============================================================ */
+            /* 阶段 B：驱动 / 块设备 / 分区 / 卷 / 盘符。 */
+            phase_b();
+
             con_puts("  ---- takeover self-check ----\r\n");
             {
                 int i, n = blk_count();
@@ -976,41 +1052,92 @@ static void read_line(char *line, UINTN cap) {
     line[n] = 0;
 }
 
-int shell_start(void) {
+/* ============================================================================
+ * **两个启动脚本，两个世界。**
+ *
+ *   autoexec.bat   阶段 A：固件还活着。只做只读的事（SET / CD / TYPE / DIR），
+ *                  以及把控制台切到我们自己的后端。
+ *
+ *   autotnxr.bat   阶段 B：固件已经没了。这里才是写操作、分区工具、常驻程序
+ *                  该待的地方 —— 它们依赖的都是我们自己的驱动和文件系统。
+ *
+ * 为什么必须分开：阶段 A 启动的常驻程序，跨过边界就成了半死的进程（它攥着
+ * 固件的句柄）。它不会当场崩，会在某个完全无关的时刻崩。脚本分家是让这件事
+ * 在文件层面就写不出来。
+ * ==========================================================================*/
+
+/* 读一个启动脚本。阶段 A 走固件，阶段 B 只走我们自己的 FAT。 */
+static int read_startup(const char *path, char *buf, UINTN cap, UINTN *len) {
+    *len = 0;
+
+    if (!gBsGone) {
+        if (!EFI_ERROR(t_read_file(path, buf, cap, len)) && *len > 0) return 1;
+        /* 固件那条路失败过一次（EFI_MEDIA_CHANGED），能走 FAT 就走 FAT。 */
+    }
+    if (fat_ready()) {
+        int rc = fat_read_text(path, buf, cap, len);
+        log_puts("[log] startup: fat read rc="); log_u64((UINT64)rc);
+        log_puts(" len="); log_u64((UINT64)*len); log_puts("\r\n");
+        if (rc == 0 && *len > 0) return 1;
+    }
+    return 0;
+}
+
+static int run_startup(const char *path, const char *label) {
     static char buf[TND_FILE_CAP];
     UINTN len = 0;
 
-    con_puts("\r\n");
-    con_puts("  " TND_NAME " Shell  (" TND_VERSION ")   type HELP for commands, EXIT to return\r\n");
+    if (!read_startup(path, buf, TND_FILE_CAP, &len)) {
+        con_puts("\r\n  (no "); con_puts(label); con_puts(", skipped)\r\n");
+        log_kv(label, "missing");
+        return 0;
+    }
+    shell_exec_batch(label, buf, len);
+    return 1;
+}
 
-    /* last step of the boot chain: run autoexec.bat
-     *
-     * **固件读不到就走 FatFs。** 同一个卷、同一个目录，
-     * efidos.sys 用固件读得到，config.sys 和 autoexec.bat 却返回
-     * EFI_MEDIA_CHANGED（0x800000000000000D）。
-     * conf.c 里已经用这条路兜住了 config.sys（实测 fr=0, len=880），
-     * autoexec.bat 用同一招。
-     *
-     * 注意这不是"绕过 bug" —— 最终形态里本来就只有 FatFs 这条路，
-     * 固件那条是过渡期的退路。 */
-    {
-        int ok = 0;
-        if (!EFI_ERROR(t_read_file(TND_AUTOEXEC, buf, TND_FILE_CAP, &len)) && len > 0) {
-            ok = 1;
-        } else if (fat_ready()) {
-            int fr = fat_read_text(TND_AUTOEXEC, buf, TND_FILE_CAP, &len);
-            log_puts("[log] autoexec: fat fallback fr="); log_u64((UINT64)fr);
-            log_puts(" len="); log_u64((UINT64)len); log_puts("\r\n");
-            if (fr == 0 && len > 0) ok = 1;
+/* 阶段 A 的 shell：只跑 autoexec.bat，不进交互。 */
+int shell_preboot(void) {
+    con_puts("\r\n");
+    con_puts("  " TND_NAME " Shell  (" TND_VERSION ")");
+    con_puts("   stage A -- firmware world\r\n");
+    run_startup(TND_AUTOEXEC, "autoexec.bat");
+    return 1;
+}
+
+/* 阶段 B 的 shell：跑 autotnxr.bat，然后进交互。 */
+int shell_start(void) {
+    con_puts("\r\n");
+    con_puts("  " TND_NAME " Shell  (" TND_VERSION ")");
+    con_puts("   type HELP for commands, EXIT to return\r\n");
+
+    /* autotnxr.bat 是阶段 B 的脚本：它依赖我们自己的驱动和 FAT。
+     * 还在阶段 A 就跳过，并说清楚为什么 —— 不然它会以「文件不存在」的形式失败，
+     * 让人以为是镜像缺文件。 */
+    if (gBsGone) {
+        /* **脚本几十行输出：期间不重画，结束时一次画出来。**
+         * 没有这一对调用，之前「滚屏不搬像素」等于没生效 —— 因为每一行
+         * 的 fb_write 结尾都会 sync 一次。 */
+        con_fb_defer(1);
+        run_startup(TND_AUTOTNX, "autotnxr.bat");
+        con_fb_defer(0);
+        {
+            UINTN sc = 0, pr = 0;
+            con_fb_stats(&sc, &pr);
+            log_kv_u64("fb.scrolls", (UINT64)sc);
+            log_kv_u64("fb.presents", (UINT64)pr);
         }
-        if (ok) shell_exec_batch("autoexec.bat", buf, len);
-        else {
-            con_puts("\r\n  (no autoexec.bat, skipped)\r\n");
-            log_kv("autoexec", "missing");
-        }
+    } else {
+        con_puts("\r\n  (stage A -- autotnxr.bat skipped; put EXITBOOT in autoexec.bat)\r\n");
+        log_kv("autotnxr", "skipped: still stage A");
     }
 
     con_puts("\r\n");
+    /* **帧缓冲 WC 的结论放在这里。**
+     * 之前在 banner 后打过一次，但 autotnxr.bat 的输出有几十行会把它顶出屏幕；
+     * 放在批处理之后、进交互之前，它就停在提示符上方，不会被冲掉。 */
+    fb_wc_report();
+
     for (;;) {
         char line[TND_MAX_LINE];
 

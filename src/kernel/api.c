@@ -568,7 +568,15 @@ static TND_ABI int api_drv_register(const TND_DRIVER_DESC *desc) {
  *
  * **只对调用者自己那个设备做。** GOP 挂在 00:01.0 上，把它的驱动摘了屏幕就黑。
  * 返回被摘掉的驱动个数（0 表示没找到那个设备，或它本来就没驱动）。 */
+/* **只是登记。** 见 pci.c 里 pci_own_defer 的说明：
+ * 太早摘会让固件读不了自己的 ESP，后面要加载的驱动文件就打不开了。 */
 static TND_ABI int api_pci_own(int bus, int dev, int fun) {
+    pci_own_defer(bus, dev, fun);
+    return 1;
+}
+
+/* 原来的实现，留着给「必须立刻摘」的场合（现在没人用）。 */
+static TND_ABI int api_pci_own_now(int bus, int dev, int fun) {
     int n = pci_disown(bus, dev, fun);      /* 真正的实现在 pci.c */
     log_puts("[log] pci_own: bdf=");
     log_u64((UINT64)((bus << 16) | (dev << 8) | fun));
@@ -578,8 +586,53 @@ static TND_ABI int api_pci_own(int bus, int dev, int fun) {
 
 /* ------------------------------------------------------- 块设备（v2.7）
  * 驱动把「读扇区」交进来。实现全在 blk.c。 */
+static TND_ABI int api_blk_count(void) { return blk_count(); }
+
+static TND_ABI tnd_u64 api_blk_sectors(int idx) {
+    const TND_BLOCK *b = blk_at(idx);
+    return b ? (tnd_u64)b->Sectors : 0;
+}
+
+static TND_ABI int api_blk_read(int idx, tnd_u64 lba, tnd_u32 count, void *buf) {
+    return blk_read(idx, (UINT64)lba, (UINT32)count, buf);
+}
+
+static TND_ABI int api_blk_write(int idx, tnd_u64 lba, tnd_u32 count, const void *buf) {
+    return blk_write(idx, (UINT64)lba, (UINT32)count, buf);
+}
+
+static TND_ABI int api_blk_part(int parent, tnd_u64 lba, tnd_u64 sectors, const char *name) {
+    return blk_add_partition(parent, (UINT64)lba, (UINT64)sectors, name);
+}
+
+static TND_ABI int api_storage_register(const struct TND_STORAGE *st) {
+    return blk_register_storage(st);
+}
+
 static TND_ABI int api_blk_register(const TND_BLOCK *b) {
     return blk_register(b);
+}
+
+/* ---- v2.11：交接区 + 阶段能力 ---- */
+static TND_ABI int api_handoff_put(const char *tag, const void *src, tnd_u32 len) {
+    return handoff_put(tag, src, (UINT32)len);
+}
+
+static TND_ABI int api_handoff_get(const char *tag, void *dst, tnd_u32 cap) {
+    return handoff_get(tag, dst, (UINT32)cap);
+}
+
+static TND_ABI tnd_u32 api_caps(void) {
+    return (tnd_u32)tnd_caps();
+}
+
+/* 阶段 A 才给固件入口；阶段 B 一律 0 —— 那时候这些指针都是野的。 */
+static TND_ABI const void *api_fw_table(void) {
+    return gBsGone ? 0 : (const void *)gEnv.ST;
+}
+
+static TND_ABI void *api_fw_image_handle(void) {
+    return gBsGone ? 0 : (void *)gEnv.ImageHandle;
 }
 
 /* ------------------------------------------------------------------ 表 */
@@ -598,7 +651,18 @@ static const TND_API_TABLE gApi = {
     api_drv_register,
     api_in_register,
     api_pci_own,
-    api_blk_register
+    api_blk_register,
+    api_storage_register,
+    api_blk_part,
+    api_blk_count,
+    api_blk_sectors,
+    api_blk_read,
+    api_blk_write,
+    api_handoff_put,
+    api_handoff_get,
+    api_caps,
+    api_fw_table,
+    api_fw_image_handle
 };
 
 const TND_API_TABLE *api_get_table(void) { return &gApi; }
